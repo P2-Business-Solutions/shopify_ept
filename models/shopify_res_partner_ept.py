@@ -23,26 +23,30 @@ class ShopifyResPartnerEpt(models.Model):
         """)
 
     @api.model
-    @tools.ormcache()
-    def _get_ecom_customer_channel_id(self):
-        """Resolve the Studio customer channel used for Shopify customers."""
-        partner_obj = self.env["res.partner"]
-        customer_channel_field = partner_obj._fields.get("x_studio_customer_channel")
-        if not customer_channel_field or customer_channel_field.type != "many2one":
+    @tools.ormcache("field_name")
+    def _get_ecom_classification_id(self, field_name):
+        field = self.env["res.partner"]._fields.get(field_name)
+        if not field or field.type != "many2one":
             return False
 
-        customer_channel_obj = self.env[customer_channel_field.comodel_name]
-        customer_channel_name_field = customer_channel_obj._rec_name
-        domain = [(customer_channel_name_field, "=ilike", "Ecom")]
-        if "x_active" in customer_channel_obj._fields:
+        classification = self.env[field.comodel_name]
+        domain = [(classification._rec_name, "=ilike", "Ecom")]
+        if "x_active" in classification._fields:
             domain.append(("x_active", "=", True))
 
-        return customer_channel_obj.sudo().search(domain, limit=1).id
+        return classification.sudo().search(domain, limit=1).id
 
     @api.model
     def _get_ecom_customer_channel_vals(self):
-        customer_channel_id = self._get_ecom_customer_channel_id()
-        return {"x_studio_customer_channel": customer_channel_id} if customer_channel_id else {}
+        field_name = "x_studio_customer_channel"
+        ecom_id = self._get_ecom_classification_id(field_name)
+        return {field_name: ecom_id} if ecom_id else {}
+
+    @api.model
+    def _get_ecom_customer_type_vals(self):
+        field_name = "x_studio_customer_type"
+        ecom_id = self._get_ecom_classification_id(field_name)
+        return {field_name: ecom_id} if ecom_id else {}
 
     def _log_customer_import_failure(self, instance, queue_line, message):
         order_line = queue_line if self.env.context.get("order_data_queue") else False
@@ -55,14 +59,27 @@ class ShopifyResPartnerEpt(models.Model):
         )
         return False
 
-    def _accepts_shopify_orders(self, partner, instance, channel_vals):
+    def _shopify_order_partner_issue(self, partner, instance, channel_vals):
         commercial = partner.commercial_partner_id
-        company = instance.shopify_company_id
-        if (not partner.active or not commercial.active
-                or (partner | commercial).company_id - company):
-            return False
-        return all(commercial[field].id == channel_id and partner[field].id in (False, channel_id)
-                   for field, channel_id in channel_vals.items())
+        if not partner or not partner.active or not commercial.active:
+            return _("The mapped Odoo contact or commercial account is missing or archived.")
+        if (partner | commercial).company_id - instance.shopify_company_id:
+            return _("The mapped Odoo contact or commercial account belongs to another company.")
+
+        for field_name, ecom_id in channel_vals.items():
+            if commercial[field_name].id not in (False, ecom_id) or partner[field_name].id not in (False, ecom_id):
+                return _("The mapped Odoo contact or commercial account has a non-Ecom Customer Channel.")
+            if commercial[field_name].id == ecom_id:
+                return None
+
+        # Older Shopify imports populated Customer Type before Customer Channel was introduced.
+        legacy_type_vals = self._get_ecom_customer_type_vals()
+        for field_name, ecom_id in legacy_type_vals.items():
+            if commercial[field_name].id == ecom_id and partner[field_name].id in (False, ecom_id):
+                return None
+        if channel_vals or legacy_type_vals:
+            return _("The mapped Odoo account lacks an Ecom classification or its contact has a conflicting Customer Type.")
+        return None
 
     def shopify_create_contact_partner(self, vals, instance, queue_line=None, *, historical_partner=None):
         """Resolve the Shopify identity before using any customer details to create a contact."""
@@ -75,10 +92,15 @@ class ShopifyResPartnerEpt(models.Model):
         channel_vals = self._get_ecom_customer_channel_vals()
         mappings = self._find_shopify_customer_mapping(customer_id, instance.id)
         if mappings:
-            if len(mappings) != 1 or not self._accepts_shopify_orders(mappings.partner_id, instance, channel_vals):
+            if len(mappings) != 1:
+                issue = _("Multiple Odoo mappings exist for this store and Shopify customer ID.")
+            else:
+                issue = self._shopify_order_partner_issue(mappings.partner_id, instance, channel_vals)
+            if issue:
                 return self._log_customer_import_failure(instance, queue_line, _(
-                    "Shopify customer %(customer)s has an ambiguous, inactive, other-company, or non-Ecom mapping. "
-                    "Review the customer mapping before retrying this import.", customer=customer_id))
+                    "Shopify customer %(customer)s could not be imported. %(issue)s "
+                    "Review the customer mapping before retrying this import.",
+                    customer=customer_id, issue=issue))
             partner = mappings.partner_id
             if "tags" in vals:
                 tag_ids = [partner_obj.create_or_search_tag(tag) for tag in (vals.get("tags") or "").split(",") if tag]
@@ -101,7 +123,7 @@ class ShopifyResPartnerEpt(models.Model):
                     "import_managed": True,
                 })
                 mapping.partner_id = historical_partner or self._create_shopify_contact(
-                    vals, instance, name, email, phone, channel_vals)
+                    vals, instance, name, email, phone, channel_vals or self._get_ecom_customer_type_vals())
         except UniqueViolation as error:
             if error.diag.constraint_name != "shopify_res_partner_ept_import_identity_uniq":
                 raise
@@ -110,16 +132,16 @@ class ShopifyResPartnerEpt(models.Model):
                 customer=customer_id))
         return mapping.partner_id
 
-    def _create_shopify_contact(self, vals, instance, name, email, phone, channel_vals):
+    def _create_shopify_contact(self, vals, instance, name, email, phone, classification_vals):
         partner_obj = self.env["res.partner"]
         address = vals.get("default_address") or {}
         tag_ids = [partner_obj.create_or_search_tag(tag) for tag in (vals.get("tags") or "").split(",") if tag]
         partner_vals = self.shopify_prepare_partner_vals(address, instance)
-        partner_vals.update(channel_vals, name=name, email=email, customer_rank=1, is_shopify_customer=True,
+        partner_vals.update(classification_vals, name=name, email=email, customer_rank=1, is_shopify_customer=True,
                             type="contact", category_id=[Command.set(tag_ids)],
                             phone=partner_vals.get("phone") or phone)
         if instance.import_customer_as_company and address.get("company"):
-            company = partner_obj.create(dict(channel_vals, name=address["company"], email=email,
+            company = partner_obj.create(dict(classification_vals, name=address["company"], email=email,
                                               is_company=True, customer_rank=1, is_shopify_customer=True))
             partner_vals["parent_id"] = company.id
         return partner_obj.create(partner_vals)

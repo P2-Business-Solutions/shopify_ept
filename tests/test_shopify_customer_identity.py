@@ -85,6 +85,40 @@ class TestShopifyCustomerIdentity(PayoutTestCase):
         self.assertEqual(legacy.partner_id, self.work_contact)
         self.assertEqual(self.company.industry_id, self.work)
 
+    def test_legacy_ecom_type_without_channel_reuses_existing_mapping(self):
+        legacy_type = self.env['res.partner.title'].create({'name': 'Legacy Ecom Type'})
+        partner = self.partners.create(dict(name='Existing Online Customer', email=self.email, title=legacy_type.id))
+        mapping = self.mappings.create(dict(shopify_customer_id='101', shopify_instance_id=self.instance.id,
+                                            partner_id=partner.id))
+        with patch.object(type(self.mappings), '_get_ecom_customer_type_vals', return_value={'title': legacy_type.id}):
+            self.assertEqual(self._order_partners(self.customer)[0], partner)
+            self.assertEqual(self._order_partners({'id': 101}, pos=True)[0], partner)
+        self.assertEqual(mapping.partner_id, partner)
+        self.assertFalse(partner.industry_id)
+        self.assertEqual(partner.title, legacy_type)
+
+    def test_legacy_ecom_type_does_not_override_a_work_channel(self):
+        legacy_type = self.env['res.partner.title'].create({'name': 'Legacy Ecom Type'})
+        (self.company | self.work_contact).title = legacy_type
+        self.work_contact.industry_id = False
+        self.mappings.create(dict(shopify_customer_id='101', shopify_instance_id=self.instance.id,
+                                  partner_id=self.work_contact.id))
+        line = self.env['shopify.order.data.queue.line.ept'].create(dict(
+            shopify_instance_id=self.instance.id, shopify_order_id='order-101'))
+        with patch.object(type(self.mappings), '_get_ecom_customer_type_vals', return_value={'title': legacy_type.id}):
+            self.assertEqual(self._order_partners(self.customer, line=line), (False, False, False))
+        self.assertEqual(line.state, 'failed')
+        self.assertIn('non-Ecom Customer Channel', line.shopify_order_common_log_lines_ids.message)
+        self.assertEqual(self.company.industry_id, self.work)
+
+    def test_type_only_installation_classifies_new_customer_for_repeat_orders(self):
+        legacy_type = self.env['res.partner.title'].create({'name': 'Legacy Ecom Type'})
+        with patch.object(type(self.mappings), '_get_ecom_customer_channel_vals', return_value={}), \
+                patch.object(type(self.mappings), '_get_ecom_customer_type_vals', return_value={'title': legacy_type.id}):
+            partner = self._order_partners(self.customer)[0]
+            self.assertEqual(partner.title, legacy_type)
+            self.assertEqual(self._order_partners({'id': 101})[0], partner)
+
     def test_company_name_does_not_link_to_the_work_company(self):
         self.instance.import_customer_as_company = True
         address = dict(self.address, company=self.company.name)
