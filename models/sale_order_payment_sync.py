@@ -286,6 +286,18 @@ class SaleOrderPaymentSync(models.Model):
             '&', ('source_order_id', '=', self.shopify_order_id),
             ('payout_id.instance_id', '=', self.shopify_instance_id.id)]).payout_id
 
+    def _has_shopify_cash_customer_mapping(self, payload):
+        self.ensure_one()
+        customer_id = str((payload.get('customer') or {}).get('id') or '')
+        mappings = self.env['shopify.res.partner.ept']._find_shopify_customer_mapping(
+            customer_id, self.shopify_instance_id.id) if customer_id else self.env['shopify.res.partner.ept']
+        if len(mappings) != 1:
+            return False
+        partner = mappings._mapped_partner_for_order(self.partner_id)
+        commercial = partner.commercial_partner_id
+        return (partner.active and commercial.active and not ((partner | commercial).company_id - self.company_id)
+                and commercial == self.partner_id.commercial_partner_id)
+
     def _is_shopify_invoice_receipt(self, payment, invoices, events, credits, payload):
         """Prove one fully paid invoice within a split-invoice, single-capture sale."""
         if (len(events) != 1 or events[0]['kind'] not in ('sale', 'capture')
@@ -297,16 +309,7 @@ class SaleOrderPaymentSync(models.Model):
                 or payment.shopify_parent_transaction_id or payment.shopify_cash_timestamp
                 or payment.shopify_cash_kind or payment.shopify_cash_gateway):
             return False
-        customer_id = str((payload.get('customer') or {}).get('id') or '')
-        mapping = self.env['shopify.res.partner.ept'].search([
-            ('shopify_instance_id', '=', self.shopify_instance_id.id),
-            ('shopify_customer_id', '=', customer_id)]) if customer_id else self.env['shopify.res.partner.ept']
-        if (len(mapping) != 1 or not mapping.partner_id.active
-                or not mapping.partner_id.commercial_partner_id.active
-                or (mapping.partner_id.company_id and mapping.partner_id.company_id != self.company_id)
-                or (mapping.partner_id.commercial_partner_id.company_id
-                    and mapping.partner_id.commercial_partner_id.company_id != self.company_id)
-                or mapping.partner_id.commercial_partner_id != self.partner_id.commercial_partner_id):
+        if not self._has_shopify_cash_customer_mapping(payload):
             return False
         liquidity, counterpart, writeoffs = payment._seek_for_lines()
         if (len(liquidity) != 1 or len(counterpart) != 1 or writeoffs or not counterpart.reconciled
@@ -382,16 +385,7 @@ class SaleOrderPaymentSync(models.Model):
                 prove_cancelled_cash(payload, events, self.currency_id.compare_amounts)
             if archived_cash:
                 prove_archived_refund_cash(payload, events)
-                customer_id = str((payload.get('customer') or {}).get('id') or '')
-                mapping = self.env['shopify.res.partner.ept'].search([
-                    ('shopify_instance_id', '=', self.shopify_instance_id.id),
-                    ('shopify_customer_id', '=', customer_id)]) if customer_id else self.env['shopify.res.partner.ept']
-                if (len(mapping) != 1 or not mapping.partner_id.active
-                        or not mapping.partner_id.commercial_partner_id.active
-                        or (mapping.partner_id.company_id and mapping.partner_id.company_id != self.company_id)
-                        or (mapping.partner_id.commercial_partner_id.company_id
-                            and mapping.partner_id.commercial_partner_id.company_id != self.company_id)
-                        or mapping.partner_id.commercial_partner_id != self.partner_id.commercial_partner_id):
+                if not self._has_shopify_cash_customer_mapping(payload):
                     raise ShopifyRepairBlocked(_('The archived refund needs one active Shopify customer mapping to this order\'s customer.'), 'customer')
                 if self.picking_ids.filtered(lambda picking: picking.state != 'cancel'):
                     raise UserError(_('The archived refunded order still has stock movements. Review or cancel them before recording its cash.'))

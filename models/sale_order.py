@@ -3318,6 +3318,13 @@ class SaleOrder(models.Model):
         This method is use to update the customer in the order based on the condition it will update.
         @author: Haresh Mori @Emipro Technologies Pvt. Ltd on date 13 October 2023 .
         """
+        customer_id = str((order_data.get('customer') or {}).get('id') or '').strip()
+        if customer_id:
+            mapping = self.env['shopify.res.partner.ept']._find_shopify_customer_mapping(customer_id, instance.id)
+            if mapping._keeps_historical_order_partner(self.partner_id):
+                queue_line.state = 'done'
+                return True
+
         common_log_line_obj = self.env["common.log.lines.ept"]
         need_update_shipping_partner = False
         need_update_invoice_partner = False

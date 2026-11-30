@@ -1024,6 +1024,19 @@ class TestShopifyCashSync(PayoutTestCase):
                 order._build_shopify_cash_plan(repair=True, allow_invoice_receipt=True)
         self.assertFalse(legacy.move_id.reversal_move_ids)
 
+    def test_invoice_receipt_uses_the_ecom_customer_on_the_exact_order(self):
+        order, invoices, payload, events, payment = self._split_invoice_receipt()
+        work_partner = self.env['res.partner'].create({'name': 'Original Work Account'})
+        mapping = self.env['shopify.res.partner.ept']._find_shopify_customer_mapping(
+            payload['customer']['id'], self.instance.id)
+        mapping.write({'partner_id': work_partner.id, 'ecom_partner_id': order.partner_id.id})
+        with patch.object(type(order), '_shopify_cash_source', return_value=(payload, events)):
+            preview = self.env['shopify.payment.repair.ept'].browse(order.action_preview_shopify_payments()['res_id'])
+            preview.action_preview_invoice_receipt()
+            self.assertEqual(preview.state, 'preview', preview.preview_html)
+        self.assertEqual(payment.partner_id, order.partner_id)
+        self.assertFalse(payment.move_id.reversal_move_ids)
+
     def test_invoice_receipt_changed_customer_mapping_invalidates_approval(self):
         order, invoices, payload, events, legacy = self._split_invoice_receipt()
         with patch.object(type(order), '_shopify_cash_source', return_value=(payload, events)):

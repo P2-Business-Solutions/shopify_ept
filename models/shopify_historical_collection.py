@@ -179,7 +179,7 @@ class ShopifyHistoricalCollectionLine(models.Model):
         partners = self.env['shopify.res.partner.ept'].search([
             ('shopify_instance_id', '=', instance.id),
             ('shopify_customer_id', '=', str((payload.get('customer') or {}).get('id') or '')),
-        ]).partner_id.commercial_partner_id
+        ])._mapped_partner_for_order(order.partner_id).commercial_partner_id
         if partners:
             # Customer/amount/date are only a fallback for missing source identity.
             # Another identified capture (even on the same order) is different cash.

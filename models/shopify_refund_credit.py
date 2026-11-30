@@ -194,11 +194,11 @@ class ShopifyRefundCreditLine(models.Model):
         if currency.compare_amounts(credit._shopify_refund_credit_amount(document), amount):
             raise RepairEvidenceBlocked('CREDIT_AMOUNT_MISMATCH', _('The credit total must equal all successful cash refunds in this Shopify refund document.'))
         partner = credit.commercial_partner_id
+        order = self._repair_order()
         mappings = self.env['shopify.res.partner.ept'].search([
             ('shopify_instance_id', '=', instance.id),
             ('shopify_customer_id', '=', str((payload.get('customer') or {}).get('id') or '')),
-        ]).partner_id.commercial_partner_id
-        order = self._repair_order()
+        ])._mapped_partner_for_order(order.partner_id).commercial_partner_id
         if mappings or order:
             if (mappings and mappings != partner) or (order and order.partner_id.commercial_partner_id != partner):
                 raise RepairEvidenceBlocked('CUSTOMER_MAPPING_CONFLICT', _('The credit customer differs from the Shopify order/customer mapping.'))

@@ -132,6 +132,8 @@ class ShopifyPayoutRepairLine(models.Model):
                                     ('shopify_customer_id', '=', customer_id)])
         if existing:
             partners = existing.partner_id
+            if len(existing) == 1 and existing.ecom_partner_id:
+                partners = existing._mapped_partner_for_order(self._repair_order().partner_id)
             if (len(existing) != 1 or len(partners) != 1 or not partners.active
                     or (partners.company_id and partners.company_id != company)
                     or not partners.commercial_partner_id.active
@@ -224,7 +226,7 @@ class ShopifyPayoutRepairLine(models.Model):
         partners = self.env['shopify.res.partner.ept'].search([
             ('shopify_instance_id', '=', instance.id),
             ('shopify_customer_id', '=', str((payload.get('customer') or {}).get('id') or '')),
-        ]).partner_id.commercial_partner_id
+        ])._mapped_partner_for_order(order.partner_id).commercial_partner_id
         partner = order.partner_id.commercial_partner_id if order else partners
         if len(partner) != 1 or (partners and partners != partner):
             raise ShopifyRepairBlocked(_('Import or correct the Shopify customer mapping before preparing this refund.'), 'customer')

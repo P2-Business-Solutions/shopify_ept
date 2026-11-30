@@ -77,6 +77,8 @@ class TestShopifyPayoutRepair(PayoutTestCase):
 
     def test_historical_refund_posts_without_order_or_original_receipt_and_reuses(self):
         payout, wizard, payload, events = self._historical()
+        mapping = self.env['shopify.res.partner.ept']._find_shopify_customer_mapping('customer', self.instance.id)
+        mapping.ecom_partner_id = self.env['res.partner'].create({'name': 'Customer for New Shopify Orders'})
         with patch.object(type(payout.payout_transaction_ids), '_repair_source', return_value=(payload, events)):
             count = self.env['account.move'].search_count([])
             wizard.action_preview()
@@ -87,6 +89,7 @@ class TestShopifyPayoutRepair(PayoutTestCase):
             self.assertEqual(self.env['account.move'].search_count([]), count)
             wizard.action_apply()
             credit, payment = wizard.line_ids.credit_ids, wizard.line_ids.payment_ids
+            self.assertEqual(credit.partner_id | payment.partner_id, self.partner)
             self.assertEqual(credit.state, 'posted')
             self.assertEqual(credit.amount_total, 215.35)
             self.assertEqual(credit.invoice_line_ids.mapped('price_unit'), [224.10, -8.75])

@@ -835,7 +835,8 @@ class ShopifyInstanceEpt(models.Model):
         :return: total number of customer ids and action for customers
         """
         customer_data = {}
-        self._cr.execute("""select partner_id from shopify_res_partner_ept where shopify_instance_id = %s"""
+        self._cr.execute("""select coalesce(ecom_partner_id, partner_id) as partner_id
+                            from shopify_res_partner_ept where shopify_instance_id = %s"""
                          , (self.id,))
         result = self._cr.dictfetchall()
         customer_ids = [data.get('partner_id') for data in result]

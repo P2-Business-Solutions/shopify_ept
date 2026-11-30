@@ -73,17 +73,44 @@ class TestShopifyCustomerIdentity(PayoutTestCase):
         self.assertEqual(len(partner | other_id | other_store), 3)
         self.assertEqual((partner | other_id | other_store).mapped('email'), [self.email] * 3)
 
-    def test_known_work_mapping_is_reported_for_review(self):
+    def test_work_mapping_is_split_for_new_orders_and_preserved_for_old_orders(self):
         self.work_contact.industry_id = self.ecom
         legacy = self.mappings.create(dict(shopify_customer_id='101', shopify_instance_id=self.instance.id,
                                            partner_id=self.work_contact.id))
+        orders = self.env['sale.order']
+        old_order = orders.create(dict(shopify_instance_id=self.instance.id, shopify_order_id='old-order',
+                                       partner_id=self.company.id, partner_invoice_id=self.work_contact.id))
+        payment = self.env['account.payment'].create(dict(partner_id=self.company.id, amount=10,
+                                                          journal_id=self.journal.id))
         line = self.env['shopify.order.data.queue.line.ept'].create(dict(
-            shopify_instance_id=self.instance.id, shopify_order_id='order-101'))
-        self.assertEqual(self._order_partners(self.customer, pos=True, line=line), (False, False, False))
-        self.assertEqual(line.state, 'failed')
-        self.assertIn('Review the customer mapping', line.shopify_order_common_log_lines_ids.message)
+            shopify_instance_id=self.instance.id, shopify_order_id='old-order'))
+        payload = dict(customer=self.customer, billing_address=self.address)
+        for should_split in (False, True):
+            if should_split:
+                new_partner, shipping, billing = self._order_partners(
+                    self.customer, pos=True, addresses=dict(billing_address=self.address, shipping_address=self.address))
+                self.assertEqual(shipping.parent_id | billing.parent_id, new_partner)
+            old_order.shopify_change_customer_in_order_webhook(self.instance, line, payload)
+            self.assertEqual(line.state, 'done')
+            self.assertEqual(old_order.partner_id, self.company)
+            self.assertEqual(old_order.partner_invoice_id, self.work_contact)
+            self.assertEqual(payment.partner_id, self.company)
+            self.assertEqual(bool(legacy.ecom_partner_id), should_split)
+
+        self.assertEqual(new_partner, legacy.ecom_partner_id)
+        self.assertNotEqual(new_partner, self.company)
+        self.assertEqual(new_partner.email, self.work_contact.email)
+        self.assertEqual(new_partner.industry_id, self.ecom)
         self.assertEqual(legacy.partner_id, self.work_contact)
         self.assertEqual(self.company.industry_id, self.work)
+        self.assertEqual(self._order_partners({'id': 101})[0], new_partner)
+        self.assertEqual(self.mappings.search_shopify_partner('101', self.instance.id), new_partner)
+
+        new_order = orders.create(dict(shopify_instance_id=self.instance.id, shopify_order_id='new-order',
+                                       partner_id=new_partner.id))
+        self.assertTrue(old_order._has_shopify_cash_customer_mapping(payload))
+        self.assertTrue(new_order._has_shopify_cash_customer_mapping(payload))
+        self.assertEqual(legacy._mapped_partner_for_order(orders.partner_id), self.work_contact)
 
     def test_legacy_ecom_type_without_channel_reuses_existing_mapping(self):
         legacy_type = self.env['res.partner.title'].create({'name': 'Legacy Ecom Type'})
@@ -101,15 +128,33 @@ class TestShopifyCustomerIdentity(PayoutTestCase):
         legacy_type = self.env['res.partner.title'].create({'name': 'Legacy Ecom Type'})
         (self.company | self.work_contact).title = legacy_type
         self.work_contact.industry_id = False
-        self.mappings.create(dict(shopify_customer_id='101', shopify_instance_id=self.instance.id,
-                                  partner_id=self.work_contact.id))
+        mapping = self.mappings.create(dict(shopify_customer_id='101', shopify_instance_id=self.instance.id,
+                                            partner_id=self.work_contact.id))
+        with patch.object(type(self.mappings), '_get_ecom_customer_type_vals', return_value={'title': legacy_type.id}):
+            partner = self._order_partners(self.customer)[0]
+        self.assertEqual(partner, mapping.ecom_partner_id)
+        self.assertEqual(partner.industry_id, self.ecom)
+        self.assertEqual(self.company.industry_id, self.work)
+
+    def test_ambiguous_legacy_mappings_still_require_review(self):
+        mappings = self.mappings.create([dict(shopify_customer_id='101', shopify_instance_id=self.instance.id,
+                                               partner_id=partner.id) for partner in (self.work_contact, self.company)])
         line = self.env['shopify.order.data.queue.line.ept'].create(dict(
             shopify_instance_id=self.instance.id, shopify_order_id='order-101'))
-        with patch.object(type(self.mappings), '_get_ecom_customer_type_vals', return_value={'title': legacy_type.id}):
-            self.assertEqual(self._order_partners(self.customer, line=line), (False, False, False))
+        self.assertEqual(self._order_partners(self.customer, line=line), (False, False, False))
         self.assertEqual(line.state, 'failed')
-        self.assertIn('non-Ecom Customer Channel', line.shopify_order_common_log_lines_ids.message)
-        self.assertEqual(self.company.industry_id, self.work)
+        self.assertIn('Multiple Odoo mappings', line.shopify_order_common_log_lines_ids.message)
+        self.assertFalse(mappings.ecom_partner_id)
+
+    def test_unclassified_legacy_mapping_still_requires_review(self):
+        unclassified = self.partners.create({'name': 'Unclassified Customer', 'email': self.email})
+        mapping = self.mappings.create(dict(shopify_customer_id='101', shopify_instance_id=self.instance.id,
+                                            partner_id=unclassified.id))
+        line = self.env['shopify.order.data.queue.line.ept'].create(dict(
+            shopify_instance_id=self.instance.id, shopify_order_id='order-101'))
+        self.assertEqual(self._order_partners(self.customer, line=line), (False, False, False))
+        self.assertIn('no compatible Ecom classification', line.shopify_order_common_log_lines_ids.message)
+        self.assertFalse(mapping.ecom_partner_id)
 
     def test_type_only_installation_classifies_new_customer_for_repeat_orders(self):
         legacy_type = self.env['res.partner.title'].create({'name': 'Legacy Ecom Type'})
