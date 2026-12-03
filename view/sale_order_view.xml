@@ -49,6 +49,8 @@
             <filter name="my_sale_orders_filter" position="after">
                 <field name="shopify_order_number" string="Shopify Order Number"/>
                 <field name="shopify_order_id" string="Shopify Order Ref"/>
+                <filter name="shopify_order_type_review" string="Shopify Order Type Review"
+                        domain="[('shopify_order_type_review_reason', '!=', False)]"/>
                 <filter string="Shipped Order"
                         domain="[('shopify_order_status', '=', 'fulfilled')]"
                         help="While import order from shopify at time shipped order"
@@ -93,6 +95,14 @@
                                 <field name="shopify_instance_id" readonly="True"
                                        options="{'no_create':True,'no_create_edit':True}"/>
                                 <field name="shopify_order_status" readonly="True"/>
+                                <field name="shopify_order_type_source"/>
+                                <field name="shopify_order_type_review_reason"
+                                       invisible="not shopify_order_type_review_reason"/>
+                                <field name="shopify_order_type_review_id"
+                                       invisible="not shopify_order_type_review_reason"/>
+                                <button name="action_keep_shopify_order_type" type="object"
+                                        string="Keep Current Order Type"
+                                        invisible="not shopify_order_type_review_reason"/>
                                 <field name="shopify_discount_codes" readonly="True"/>
                                 <field name="shopify_discount_data_updated_at" readonly="True"/>
                             </group>

@@ -8,6 +8,10 @@ class StockPicking(models.Model):
     """Inhetit the model to add the fields in this model related to connector"""
     _inherit = "stock.picking"
 
+    def send_to_shipper(self):
+        self.sale_id._lock_shopify_order_classification()
+        return super().send_to_shipper()
+
     updated_in_shopify = fields.Boolean(default=False)
     is_shopify_delivery_order = fields.Boolean("Shopify Delivery Order", default=False)
     shopify_instance_id = fields.Many2one("shopify.instance.ept", "Shopify Instance")

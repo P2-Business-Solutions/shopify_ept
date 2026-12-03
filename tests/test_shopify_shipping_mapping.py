@@ -392,7 +392,7 @@ class TestShopifyShippingMapping(unittest.TestCase):
         )
         order.order_line = Records([line])
         pickings = Records(SimpleNamespace(
-            state=state, location_dest_id=SimpleNamespace(usage=usage), write=Mock(),
+            state=state, location_dest_id=SimpleNamespace(usage=usage), carrier_id=self.fedex, write=Mock(),
         ) for state, usage in (("assigned", "customer"), ("done", "customer"),
                               ("cancel", "customer"), ("assigned", "internal")))
         order.picking_ids = pickings

@@ -8,6 +8,7 @@ import time
 import pytz
 
 from dateutil import parser
+from psycopg2.extensions import TransactionRollbackError
 
 from odoo import models, fields, api, _
 from odoo.exceptions import UserError
@@ -26,6 +27,7 @@ from .shopify_fulfillment_utils import (
     select_least_automated_workflow,
 )
 from .shopify_order_utils import (
+    compare_shopify_order_revisions,
     filter_importable_order_lines,
     is_cash_only_shopify_order,
     find_matching_shopify_tag,
@@ -36,6 +38,10 @@ from .shopify_order_utils import (
     get_shopify_order_fiscal_position_vals,
     get_shopify_warehouse_hold_vals,
     is_removed_order_line,
+    is_replayed_shopify_order,
+    shopify_order_revision,
+    shopify_order_tag_names,
+    shopify_order_tag_snapshot,
 )
 from .shopify_transaction_utils import find_transaction_id
 
@@ -572,7 +578,7 @@ class SaleOrder(models.Model):
                     _logger.info("Created discount line for Odoo order(%s) and Shopify order is (%s)", self.name,
                                  order_number)
 
-    def update_shopify_shipping_lines_ept(self, instance, order_response):
+    def update_shopify_shipping_lines_ept(self, instance, order_response, carrier_only=False):
         """Synchronize a manually refreshed order's current Shopify shipping charge.
 
         If the original delivery line has already been invoiced, preserve it and
@@ -589,13 +595,18 @@ class SaleOrder(models.Model):
         existing_delivery_lines = self.order_line.filtered("is_delivery")
         for shipping_line, carrier in self._shopify_resolve_shipping_lines(order_response, instance):
             shipping_product = carrier.product_id if carrier else instance.shipping_product_id
-            if carrier and self.carrier_id != carrier:
-                self.carrier_id = carrier
-                self.picking_ids.filtered(
+            if carrier and (carrier_only or self.carrier_id != carrier):
+                if self.carrier_id != carrier:
+                    self.carrier_id = carrier
+                    changed = True
+                open_pickings = self.picking_ids.filtered(
                     lambda picking: picking.location_dest_id.usage == "customer"
                     and picking.state not in ("done", "cancel")
-                ).write({"carrier_id": carrier.id})
-                changed = True
+                    and picking.carrier_id != carrier
+                )
+                if open_pickings:
+                    open_pickings.write({"carrier_id": carrier.id})
+                    changed = True
             if not shipping_product:
                 continue
 
@@ -611,6 +622,16 @@ class SaleOrder(models.Model):
                 delivery_line = existing_delivery_lines.filtered(
                     lambda line: not (line.shopify_line_id or "").endswith("-shipping-adjustment")
                 )[:1]
+
+            if carrier_only:
+                if delivery_line and delivery_line.product_id != shipping_product:
+                    delivery_line.write({
+                        "product_id": shipping_product.id,
+                        "price_unit": delivery_line.price_unit,
+                        "tax_id": [fields.Command.set(delivery_line.tax_id.ids)],
+                    })
+                    changed = True
+                continue
 
             shipping_price = shipping_line.get("price") or 0.0
             if instance.order_visible_currency:
@@ -673,7 +694,7 @@ class SaleOrder(models.Model):
                 existing_delivery_lines = self.order_line.filtered("is_delivery")
                 changed = True
 
-        if changed:
+        if changed and not carrier_only:
             self._apply_discount_code_analytic_account(instance, order_response)
             self.message_post(body=_("Shipping method and charges updated from Shopify."))
         return changed
@@ -747,6 +768,14 @@ class SaleOrder(models.Model):
                 _logger.info("Done the Process of order Because Shopify Order(%s) is exist in Odoo and Odoo order is("
                              "%s)", order_number, sale_order.name)
                 continue
+
+            if order_response.get("_shopify_tag_conflict"):
+                pending = shopify_order_tag_snapshot(order_response)
+                _current, snapshot = self._read_current_shopify_order_tags(
+                    str(order_response["id"]), instance, pending["revision"],
+                )
+                order_response.pop("tags", None)
+                order_response["_shopify_pending_tags"] = snapshot
 
             partner, delivery_address, invoice_address = self.prepare_shopify_customer_and_addresses(
                 order_response, pos_order, instance, order_data_line)
@@ -868,6 +897,8 @@ class SaleOrder(models.Model):
             else:
                 order_data_line.write({"state": "done", "processed_at": datetime.now(),
                                        "sale_order_id": sale_order.id, "order_data": False})
+                if order_response.get("_shopify_order_delivery"):
+                    sale_order.shopify_order_webhook_revision = shopify_order_revision(order_response)
             _logger.info("Processed the Odoo Order %s process and Shopify Order (%s)", sale_order.name, order_number)
 
         return order_ids
@@ -1523,7 +1554,10 @@ class SaleOrder(models.Model):
     def create_or_search_sale_tag(self, tag):
         crm_tag_obj = self.env['crm.tag']
         tag = tag.strip()
-        exists_tag = crm_tag_obj.search([('name', '=ilike', tag)], limit=1)
+        pattern = tag.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        exists_tag = crm_tag_obj.search([('name', '=ilike', pattern)]).filtered(
+            lambda candidate: candidate.name.casefold() == tag.casefold()
+        )[:1]
         if not exists_tag:
             exists_tag = crm_tag_obj.create({'name': tag})
         return exists_tag.id
@@ -1778,11 +1812,10 @@ class SaleOrder(models.Model):
             @change : pass tag_ids on vals by Nilam Kubavat for task id : 190111 at 19/05/2022
         """
         utm_source, utm_medium, utm_campaign = self.set_utm_source_medium_campaign(order_response)
-        tags = (order_response.get("tags") or "").split(",")
-        tag_ids = []
-        for tag in filter(str.strip, tags):
-            tag_ids.append(self.create_or_search_sale_tag(tag))
-        order_type = self._get_shopify_order_type(order_response, instance)
+        snapshot = shopify_order_tag_snapshot(order_response)
+        tags = snapshot.get("tags", [])
+        tag_ids = [self.create_or_search_sale_tag(tag) for tag in shopify_order_tag_names(tags)]
+        order_type = self._get_shopify_order_type({"tags": tags}, instance)
         order_vals = {
             "checkout_id": order_response.get("checkout_id"),
             "note": order_response.get("note") if order_response.get("note") else '',
@@ -1795,8 +1828,11 @@ class SaleOrder(models.Model):
             "auto_workflow_process_id": workflow and workflow.id,
             "client_order_ref": order_response.get("name"),
             # "analytic_account_id": instance.shopify_analytic_account_id.id if instance.shopify_analytic_account_id else False,
-            "tag_ids": tag_ids,
+            "tag_ids": [fields.Command.set(tag_ids)],
+            "shopify_source_tag_ids": [fields.Command.set(tag_ids)],
+            "shopify_tag_revision": snapshot.get("revision"),
             "order_type_id": order_type.id,
+            "shopify_order_type_source": "shopify",
             "source_id": utm_source and utm_source.id or False,
             "medium_id": utm_medium and utm_medium.id or False,
             "campaign_id": utm_campaign and utm_campaign.id or False,
@@ -1824,6 +1860,10 @@ class SaleOrder(models.Model):
 
     def _get_shopify_order_type(self, order_response, instance):
         """Resolve an imported order's type from its tags and instance default."""
+        return (self._get_shopify_order_type_mapping(order_response, instance).order_type_id
+                or instance.shopify_default_order_type_id)
+
+    def _get_shopify_order_type_mapping(self, order_response, instance):
         mappings = instance.shopify_order_type_mapping_ids.sorted(
             key=lambda mapping: (mapping.sequence, mapping.id)
         )
@@ -1833,14 +1873,11 @@ class SaleOrder(models.Model):
         )
         if matching_tag:
             normalized_matching_tag = matching_tag.strip().casefold()
-            mapping = mappings.filtered(
+            return mappings.filtered(
                 lambda item: item.shopify_tag.strip().casefold()
                 == normalized_matching_tag
             )[:1]
-            if mapping:
-                return mapping.order_type_id
-
-        return instance.shopify_default_order_type_id
+        return mappings.browse()
 
     def create_and_done_stock_move_ept(self, order_line, customers_location, bom_line=False, vendor_location=False):
         """
@@ -2835,7 +2872,6 @@ class SaleOrder(models.Model):
             shopify_instance = queue_line.shopify_instance_id
             order_data = json.loads(queue_line.order_data)
             shopify_status = order_data.get("financial_status")
-            shopify_tags = order_data.get("tags")
             shopify_note = order_data.get("note")
 
             order = self.search_existing_shopify_order(order_data, shopify_instance, order_data.get("order_number"))
@@ -2868,12 +2904,29 @@ class SaleOrder(models.Model):
                     queue_line.write({'state': 'done', 'processed_at': datetime.now()})
                 return True
             try:
+                order._lock_shopify_order_classification()
+                revision = shopify_order_revision(order_data)
+                is_webhook = bool(order_data.get("_shopify_order_delivery"))
+                if is_webhook and (
+                    is_replayed_shopify_order(revision, order.shopify_order_webhook_revision or {})
+                    or compare_shopify_order_revisions(revision, order.shopify_tag_revision or {}) == -1
+                ):
+                    queue_line.write({"state": "done", "processed_at": datetime.now(), "sale_order_id": order.id})
+                    continue
                 need_to_done_queue = True
                 if is_cash_only_shopify_order(order_data):
                     order._sync_shopify_discount_data(order_data)
                     order._process_shopify_cancelled_import(order_data, queue_line)
                     continue
                 is_manual_update = created_by == 'Manual Update'
+                with self.env.cr.savepoint():
+                    needs_review = order._reconcile_shopify_order_tags(order_data, instance)
+                if needs_review:
+                    queue_line.write({"state": "failed", "processed_at": datetime.now(), "sale_order_id": order.id})
+                    continue
+                if is_webhook and compare_shopify_order_revisions(revision, order.shopify_tag_revision or {}) == -1:
+                    queue_line.write({"state": "done", "processed_at": datetime.now(), "sale_order_id": order.id})
+                    continue
                 if is_manual_update:
                     order._shopify_resolve_shipping_lines(order_data, instance)
                 previous_external_error = order._shopify_external_order_error()
@@ -2960,14 +3013,17 @@ class SaleOrder(models.Model):
                         self.process_picking_return(shopify_status, order_data, order, created_by, instance,
                                                     queue_line)
 
-                if shopify_tags:
-                    self.update_tag_in_shopify_order(order, shopify_tags)
-
                 if shopify_note:
                     order.write({"note": shopify_note if shopify_note else ''})
 
                 if need_to_done_queue:
                     queue_line.write({'state': 'done', 'processed_at': datetime.now()})
+                if is_webhook and queue_line.state == "done":
+                    order.shopify_order_webhook_revision = {
+                        **(order.shopify_order_webhook_revision or {}), **revision,
+                    }
+            except TransactionRollbackError:
+                raise
             except Exception as error:
                 message = "Receive error while process webhook flow, Error is:  (%s)" % (error)
                 _logger.info(message)
@@ -2984,19 +3040,6 @@ class SaleOrder(models.Model):
                     f'Commit the Data till the Queue line {queue_line.name} for Queue {queue_line.shopify_order_data_queue_id.name}')
                 self._cr.commit()
         return orders
-
-    def update_tag_in_shopify_order(self, order, shopify_tags):
-        """
-        This method is used for update tag in shopify orders.
-        :param order:
-        :param shopify_tags:
-        :return:
-        """
-        tags = shopify_tags.split(",") if shopify_tags != '' else shopify_tags
-        tag_ids = []
-        for tag in tags:
-            tag_ids.append(self.create_or_search_sale_tag(tag))
-        order.write({"tag_ids": tag_ids})
 
     def process_picking_return(self, shopify_status, order_data, order, created_by, instance, queue_line):
         common_log_line_obj = self.env["common.log.lines.ept"]

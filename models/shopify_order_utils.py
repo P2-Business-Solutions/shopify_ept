@@ -2,6 +2,7 @@
 # See LICENSE file for full copyright and licensing details.
 
 from copy import deepcopy
+from datetime import datetime, timezone
 
 
 def is_removed_order_line(line):
@@ -51,6 +52,64 @@ def normalize_shopify_tags(tags):
         for tag in (tags or [])
         if str(tag).strip()
     }
+
+
+def shopify_order_revision(order):
+    """Keep source clocks independent of receipt time and Odoo write dates."""
+    delivery = order.get("_shopify_order_delivery") or {}
+    revision = {}
+    for name, value in (
+        ("updated_at", order.get("updated_at")),
+        ("triggered_at", delivery.get("triggered_at")),
+    ):
+        if isinstance(value, str):
+            try:
+                timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if timestamp.tzinfo is not None:
+                    revision[name] = timestamp.astimezone(timezone.utc).isoformat(timespec="microseconds")
+            except (ValueError, OverflowError):
+                pass
+    if delivery.get("event_id"):
+        revision["event_id"] = delivery["event_id"]
+    return revision
+
+
+def compare_shopify_order_revisions(incoming, previous):
+    """Compare comparable clocks. None means the order of the snapshots is unknown."""
+    equal_clock = False
+    for clock in ("updated_at", "triggered_at"):
+        if incoming.get(clock) and previous.get(clock):
+            if incoming[clock] != previous[clock]:
+                return 1 if incoming[clock] > previous[clock] else -1
+            equal_clock = True
+    return 0 if equal_clock else None
+
+
+def is_replayed_shopify_order(incoming, previous):
+    return bool(
+        (incoming.get("event_id") and incoming["event_id"] == previous.get("event_id"))
+        or compare_shopify_order_revisions(incoming, previous) == -1
+    )
+
+
+def shopify_order_tag_snapshot(order):
+    """Distinguish an explicit empty tag set from a partial update."""
+    tags = order.get("tags")
+    if isinstance(tags, str) or (
+        isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)
+    ):
+        return {"tags": tags, "revision": shopify_order_revision(order)}
+    return order.get("_shopify_pending_tags") or {}
+
+
+def shopify_order_tag_names(tags):
+    """Keep source spelling for display, dropping blanks and normalized duplicates."""
+    names = {}
+    for tag in tags.split(",") if isinstance(tags, str) else tags:
+        tag = tag.strip()
+        if tag:
+            names.setdefault(tag.casefold(), tag)
+    return list(names.values())
 
 
 def find_matching_shopify_tag(tags, configured_tags):

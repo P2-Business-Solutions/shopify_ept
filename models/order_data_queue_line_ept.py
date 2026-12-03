@@ -7,7 +7,14 @@ from odoo import models, fields
 from .. import shopify
 from ..shopify.pyactiveresource.connection import ClientError
 from dateutil.relativedelta import relativedelta
-from .shopify_order_utils import is_cash_only_shopify_order
+from .shopify_order_utils import (
+    compare_shopify_order_revisions,
+    is_cash_only_shopify_order,
+    is_replayed_shopify_order,
+    normalize_shopify_tags,
+    shopify_order_revision,
+    shopify_order_tag_snapshot,
+)
 
 _logger = logging.getLogger("Shopify Order Queue Line")
 
@@ -85,17 +92,48 @@ class ShopifyOrderDataQueueLineEpt(models.Model):
         # fulfillment_data = shopify_order.get('fulfillment_orders')
         # new_order_data.update({'fulfillment_data': fulfillment_data})
 
-        order_data = json.dumps(order_data)
         existing_data = order_data_queue_line_obj
         if created_by != "manual_update":
+            # Serialize concurrent deliveries for this shop and order before
+            # deciding whether a pending payload may be replaced.
+            self.env.cr.execute(
+                "SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+                [instance.id, str(order_dict.get("id"))],
+            )
+            if created_by == "webhook":
+                order = self.env["sale.order"].search([
+                    ("shopify_instance_id", "=", instance.id),
+                    ("shopify_order_id", "=", str(order_dict.get("id"))),
+                ], limit=1)
+                order._lock_shopify_order_classification()
+                if order and is_replayed_shopify_order(
+                    shopify_order_revision(order_data), order.shopify_order_webhook_revision or {},
+                ):
+                    return False
             existing_data = order_data_queue_line_obj.search(
                 [('shopify_order_id', '=', order_dict.get('id')), ('shopify_instance_id', '=', instance.id),
                  ('state', 'in', ['draft', 'failed']),
                  ('shopify_order_data_queue_id.is_action_require', '=', False)], limit=1)
         existing_queue = existing_data.shopify_order_data_queue_id
+        if existing_data and existing_data.order_data:
+            previous = json.loads(existing_data.order_data)
+            if is_replayed_shopify_order(shopify_order_revision(order_data), shopify_order_revision(previous)):
+                return False
+            incoming_tags = shopify_order_tag_snapshot(order_data)
+            pending_tags = shopify_order_tag_snapshot(previous)
+            if pending_tags and not incoming_tags:
+                order_data["_shopify_pending_tags"] = pending_tags
+                order_data["_shopify_tag_conflict"] = bool(previous.get("_shopify_tag_conflict"))
+            elif pending_tags and compare_shopify_order_revisions(
+                incoming_tags["revision"], pending_tags["revision"],
+            ) in (None, 0):
+                order_data["_shopify_tag_conflict"] = bool(
+                    previous.get("_shopify_tag_conflict")
+                    or normalize_shopify_tags(incoming_tags["tags"]) != normalize_shopify_tags(pending_tags["tags"])
+                )
         order_queue_line_vals = {"shopify_order_id": order_dict.get("id", False),
                                  "shopify_instance_id": instance.id,
-                                 "order_data": order_data,
+                                 "order_data": json.dumps(order_data),
                                  "name": order_dict.get("name", ""),
                                  "customer_name": customer_name,
                                  "customer_email": customer_email,
@@ -163,7 +201,7 @@ class ShopifyOrderDataQueueLineEpt(models.Model):
             data = json.loads(json.dumps(order))
             if instance.import_buy_with_prime_shopify_order:
                 queue_type_is_buy_with_prime = any(
-                    buy_with_prime_tag.name in data.get("tags") for buy_with_prime_tag in
+                    buy_with_prime_tag.name in (data.get("tags") or "") for buy_with_prime_tag in
                     instance.buy_with_prime_tag_ids)
             data.update({'fulfillment_data': fulfillment_data, "buy_with_prime": queue_type_is_buy_with_prime})
             customer_name, customer_email = self.get_customer_name_and_email(order)

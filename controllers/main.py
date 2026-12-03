@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 # See LICENSE file for full copyright and licensing details.
 
+import base64
+import hmac
 import logging
 import requests
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from odoo import http
 from odoo.http import request
 from .. import shopify
+from werkzeug.exceptions import Forbidden
 from werkzeug.utils import redirect
 
 _logger = logging.getLogger("Shopify Controller")
@@ -91,6 +94,26 @@ class Main(http.Controller):
         if not res:
             return
 
+        httprequest = request.httprequest
+        headers = httprequest.headers
+        host = instance.shopify_host
+        configured_domain = urlsplit(host if "://" in host else "//" + host).hostname
+        signature = headers.get("X-Shopify-Hmac-Sha256", "")
+        expected_signature = base64.b64encode(hmac.digest(
+            (instance.shopify_shared_secret or "").encode(), httprequest.get_data(), "sha256",
+        )).decode("ascii")
+        if (configured_domain != headers.get("X-Shopify-Shop-Domain", "").lower()
+                or headers.get("X-Shopify-Topic") != "orders/updated"
+                or not instance.shopify_shared_secret
+                or not hmac.compare_digest(signature.encode(), expected_signature.encode())):
+            raise Forbidden()
+
+        res.pop("_shopify_pending_tags", None)
+        res.pop("_shopify_tag_conflict", None)
+        res["_shopify_order_delivery"] = {
+            "triggered_at": headers.get("X-Shopify-Triggered-At"),
+            "event_id": headers.get("X-Shopify-Event-Id") or headers.get("X-Shopify-Webhook-Id"),
+        }
         _logger.info("UPDATE ORDER WEBHOOK call for order: %s", res.get("name"))
 
         fulfillment_status = res.get("fulfillment_status") or "unfulfilled"

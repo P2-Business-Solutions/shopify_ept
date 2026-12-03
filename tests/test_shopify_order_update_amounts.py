@@ -1,5 +1,6 @@
 """Exercise the real order-update methods without requiring an Odoo database."""
 import ast
+from contextlib import nullcontext
 from datetime import datetime
 import importlib.util
 import json
@@ -35,10 +36,12 @@ def load_methods():
     namespace = {
         '_': lambda message: message, '_logger': logging.getLogger(__name__),
         'datetime': datetime, 'json': json,
+        'TransactionRollbackError': type('TransactionRollbackError', (Exception,), {}),
         'float_is_zero': lambda amount, precision_digits: round(amount, precision_digits) == 0,
         'float_compare': lambda a, b, precision_digits: round(a - b, precision_digits),
         **{name: getattr(UTILS, name) for name in (
-            'filter_importable_order_lines', 'is_removed_order_line', 'is_cash_only_shopify_order')},
+            'filter_importable_order_lines', 'is_removed_order_line', 'is_cash_only_shopify_order',
+            'shopify_order_revision')},
     }
     exec(compile(ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[])),
                  'sale_order.py', 'exec'), namespace)
@@ -99,6 +102,7 @@ class Environment(dict):
     def __init__(self):
         super().__init__()
         self.context = {}
+        self.cr = SimpleNamespace(savepoint=nullcontext)
 
 
 class Order:
@@ -126,10 +130,11 @@ class Order:
         self.env['sale.order.line'] = SimpleNamespace(create=self.create_line, search=self.search_line)
         for name in ('_sync_shopify_discount_data', '_shopify_apply_external_order_adjustments',
                      '_apply_discount_code_analytic_account', '_shopify_resolve_shipping_lines',
-                     'update_shopify_shipping_lines_ept'):
+                     'update_shopify_shipping_lines_ept', '_lock_shopify_order_classification'):
             setattr(self, name, Mock())
         for name in ('_shopify_external_order_error', '_shopify_record_external_order_error',
-                     '_shopify_skip_exact_tax_line', '_get_discount_code_config', 'check_mismatch_details'):
+                     '_shopify_skip_exact_tax_line', '_get_discount_code_config', 'check_mismatch_details',
+                     '_reconcile_shopify_order_tags'):
             setattr(self, name, Mock(return_value=False))
         self.invoice_snapshots = []
 
