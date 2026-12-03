@@ -18,6 +18,11 @@ class StockMove(models.Model):
     shopify_is_free_product = fields.Boolean("Free Product (Discount)", default=False,
                                              help="True if linked sale order line was 100%% discounted")
 
+    def _action_done(self, cancel_backorder=False):
+        orders = self.sale_line_id.order_id | self.picking_id.sale_id
+        orders._lock_shopify_order_classification()
+        return super()._action_done(cancel_backorder=cancel_backorder)
+
     def _get_new_picking_values(self):
         """We need this method to set Shopify Instance in Stock Pickin"""
         res = super(StockMove, self)._get_new_picking_values()

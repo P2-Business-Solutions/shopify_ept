@@ -50,10 +50,21 @@ Leave all the rows for that type blank to use the general shipping mappings.
 An archived or wrong-company method requires correction instead of falling
 through to the retail method.
 
-For an existing Odoo order, manual refresh respects its saved Order Type,
-including a deliberate manual change, instead of reclassifying it from Shopify
-tags. Changing the type alone does not rewrite shipping: use **Update Order**
-to apply the current mapping to the order and its open deliveries.
+Since version 18.0.3.64, an order webhook or **Update Order** can reclassify an
+order that the connector classified at import. When Shopify adds or removes a
+mapped tag, the new type can update the mapped carrier and the delivery product
+on an open, unlabeled order. The tag-based carrier change preserves the shipping
+charge. A deliberate Odoo Order Type edit gives the manual selection precedence.
+
+Use the **Shopify Order Type Review** filter to find queued updates that need a
+decision. The **Shopify Info** tab shows the proposed type and the reason, and
+the chatter records the Shopify revision and affected documents. Older orders
+whose type source is unknown require review when the tags suggest a different
+type. Orders with invoices or completed transfers go to Accounting. Issued
+tracking or labels require shipping review. After reviewing the documents,
+choose **Keep Current Order Type** to retain the saved type as a manual choice.
+An accounting user must acknowledge an accounting review. Then use **Update
+Order** to resume synchronization from Shopify's current order.
 
 Review the old `shopify / Free Shipping` fields on FedEx Warranty and UPS Ground
 Warranty. They duplicate UPS Ground's old mapping. The new explicit mapping

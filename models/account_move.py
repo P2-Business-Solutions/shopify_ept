@@ -38,6 +38,9 @@ class AccountMove(models.Model):
                                               help="It is used to identify that order has multi-payment gateway or not")
 
     def _post(self, soft=True):
+        orders = (self.invoice_line_ids.sale_line_ids.order_id
+                  | self.shopify_refund_order_id | self.origin_payment_id.shopify_cash_order_id)
+        orders._lock_shopify_order_classification()
         posted = super()._post(soft=soft)
         invoices = posted.filtered(lambda move: move.state == 'posted' and move.move_type == 'out_invoice')
         orders = invoices.invoice_line_ids.sale_line_ids.order_id.filtered('shopify_instance_id').filtered(
