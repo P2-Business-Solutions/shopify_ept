@@ -1,0 +1,97 @@
+"""Database regressions for specific gift-card redemption service products."""
+try:
+    from .test_shopify_payout_generation import PayoutTestCase
+except ImportError:
+    from test_shopify_payout_generation import PayoutTestCase
+
+try:
+    from odoo.exceptions import UserError, ValidationError
+except ModuleNotFoundError:
+    pass
+
+
+class TestShopifyGiftCardRedemptionMapping(PayoutTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.deferred, cls.revenue = cls.env["account.account"].create([
+            {"name": "Gift Deferred", "code": "SHGIFTDEF", "account_type": "liability_current",
+             "company_ids": [(6, 0, cls.env.company.ids)]},
+            {"name": "Gift Revenue", "code": "SHGIFTREV", "account_type": "income",
+             "company_ids": [(6, 0, cls.env.company.ids)]},
+        ])
+        cls.generic, cls.specific = cls.env["product.product"].create([
+            {"name": name, "type": "service", "invoice_policy": "order",
+             "taxes_id": [(5, 0, 0)], "property_account_income_id": cls.revenue.id}
+            for name in ("Generic Gift", "Specific GIFT135A")
+        ])
+        cls.sales_journal = cls.env["account.journal"].create({
+            "name": "Gift Card Sales", "code": "SHGC", "type": "sale",
+            "company_id": cls.env.company.id,
+        })
+        cls.tag = cls.env["crm.tag"].create({"name": "GIFT135A"})
+        cls.instance.write({
+            "gift_card_product_id": cls.generic.id,
+            "gift_card_deferred_revenue_account_id": cls.deferred.id,
+            "gift_card_revenue_account_id": cls.revenue.id,
+            "gift_card_redemption_tag_ids": [(6, 0, cls.tag.ids)],
+        })
+
+    def order(self, tag=None):
+        return self.env["sale.order"].create({
+            "partner_id": self.env["res.partner"].create({"name": "Gift Card Customer"}).id,
+            "shopify_instance_id": self.instance.id,
+            "tag_ids": [(6, 0, (tag or self.tag).ids)],
+        })
+
+    def mapping(self, product=None):
+        return self.env["shopify.gift.card.redemption.mapping.ept"].create({
+            "instance_id": self.instance.id, "tag_id": self.tag.id,
+            "product_id": (product or self.specific).id,
+        })
+
+    def test_unmapped_uses_existing_generic_product_and_accounts(self):
+        order = self.order()
+        order._create_gift_card_deferred_revenue_lines(self.instance)
+        self.assertEqual(order.order_line.product_id, self.generic)
+        self.assertEqual(sorted(order.order_line.mapped("price_unit")), [-135, 135])
+        self.assertEqual(order.order_line.filtered("is_gift_card_payment_line")._prepare_invoice_line()["account_id"], self.deferred.id)
+        self.assertEqual(order.order_line.filtered("is_gift_card_revenue_line")._prepare_invoice_line()["account_id"], self.revenue.id)
+
+    def test_mapped_product_is_used_on_both_lines_and_no_inventory_moves(self):
+        self.mapping()
+        order = self.order()
+        order._create_gift_card_deferred_revenue_lines(self.instance)
+        self.assertEqual(order.order_line.product_id, self.specific)
+        self.assertFalse(order.order_line.tax_id)
+        self.assertEqual(sorted(order.order_line.mapped("price_unit")), [-135, 135])
+        self.assertEqual(order.amount_total, 0)
+        self.assertEqual(order.order_line.filtered("is_gift_card_payment_line")._prepare_invoice_line()["account_id"], self.deferred.id)
+        self.assertEqual(order.order_line.filtered("is_gift_card_revenue_line")._prepare_invoice_line()["account_id"], self.revenue.id)
+        order.action_confirm()
+        self.assertFalse(order.picking_ids)
+        invoice = order.with_context(default_journal_id=self.sales_journal.id)._create_invoices()
+        invoice.action_post()
+        self.assertEqual(invoice.state, "posted")
+        self.assertEqual(invoice.invoice_line_ids.product_id, self.specific)
+        self.assertEqual(invoice.amount_total, 0)
+        self.assertEqual(invoice.invoice_line_ids.filtered(
+            lambda line: line.account_id == self.deferred).balance, 135)
+        self.assertEqual(invoice.invoice_line_ids.filtered(
+            lambda line: line.account_id == self.revenue).balance, -135)
+        self.assertFalse(invoice.line_ids.filtered(lambda line: line.display_type == "cogs"))
+
+    def test_storable_product_cannot_be_mapped(self):
+        stock_product = self.env["product.product"].create({
+            "name": "Physical Gift Card", "type": "consu", "is_storable": True,
+        })
+        with self.assertRaises(ValidationError), self.cr.savepoint():
+            self.mapping(stock_product)
+
+    def test_product_changed_after_mapping_blocks_import(self):
+        self.mapping()
+        self.specific.active = False
+        order = self.order()
+        with self.assertRaises(UserError), self.cr.savepoint():
+            order._create_gift_card_deferred_revenue_lines(self.instance)
+        self.assertFalse(order.order_line)
