@@ -376,6 +376,12 @@ class ShopifyInstanceEpt(models.Model):
              "tag name (e.g. GIFT110E → $110). Two extra balancing lines are "
              "added to the order to transfer that amount from Deferred Revenue "
              "to Sales.")
+    gift_card_redemption_mapping_ids = fields.One2many(
+        "shopify.gift.card.redemption.mapping.ept", "instance_id",
+        string="Gift Card Redemption Products",
+        help="Optional specific service product per configured redemption tag. "
+             "Unmapped tags continue using the generic gift card product.",
+    )
     gift_card_revenue_account_id = fields.Many2one(
         "account.account", string="Gift Card Revenue Account",
         help="When a gift card is redeemed, the revenue-recognition line "

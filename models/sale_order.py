@@ -1711,8 +1711,10 @@ class SaleOrder(models.Model):
         gc_tags = instance.gift_card_redemption_tag_ids
         gc_names = {name.strip().upper() for name in gc_tags.mapped('name')}
         wholesale_value = 0.0
+        matched_tag = False
         for tag in self.tag_ids:
             if tag.name.strip().upper() in gc_names:
+                matched_tag = tag.name
                 wholesale_value = self._parse_wholesale_value_from_tag(tag.name)
                 break
         if wholesale_value <= 0.0:
@@ -1723,7 +1725,10 @@ class SaleOrder(models.Model):
             return
 
         sale_order_line_obj = self.env["sale.order.line"]
-        gift_product = instance.gift_card_product_id
+        mapped_product = self.env["shopify.gift.card.redemption.mapping.ept"]._product_for_tag(
+            instance, matched_tag,
+        )
+        gift_product = mapped_product or instance.gift_card_product_id
         uom_id = gift_product.uom_id.id if gift_product else False
 
         base_vals = {
@@ -1733,6 +1738,9 @@ class SaleOrder(models.Model):
             "product_uom": uom_id,
             "product_uom_qty": 1,
         }
+        if mapped_product:
+            # These balancing entries are accounting-only, not taxable merchandise.
+            base_vals["tax_id"] = [(5, 0, 0)]
         analytic_distribution = self._get_shopify_analytic_distribution(instance)
         if analytic_distribution:
             base_vals['analytic_distribution'] = analytic_distribution

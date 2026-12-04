@@ -103,6 +103,13 @@
             <field name="domain_force">[('company_id', 'in', company_ids)]</field>
         </record>
 
+        <record model="ir.rule" id="shopify_gift_card_redemption_mapping_company_rule">
+            <field name="name">Shopify Gift Card Redemption Mapping multi-company</field>
+            <field name="model_id" ref="model_shopify_gift_card_redemption_mapping_ept"/>
+            <field name="global" eval="True"/>
+            <field name="domain_force">[('company_id', 'in', company_ids)]</field>
+        </record>
+
         <!-- Multi - Company Payout report -->
         <record model="ir.rule" id="shopify_multi_com_payout_report_rule">
             <field name="name">Shopify payout report multi-company</field>
