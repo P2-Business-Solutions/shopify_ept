@@ -1667,19 +1667,37 @@ class SaleOrder(models.Model):
         })
         return discount_config
 
-    def _is_gift_card_redemption_order(self, instance):
-        """Check whether this order should treat discounts as gift card payments.
-        Returns True when any of the order's tags match the instance's
-        gift_card_redemption_tag_ids configuration.  Comparison is by
-        normalised name (stripped, case-insensitive) so that whitespace
-        differences between Shopify-imported tags and manually-configured
-        tags do not cause a mismatch."""
-        gc_tags = instance.gift_card_redemption_tag_ids
-        if not gc_tags:
+    def _gift_card_redemption_tag(self, instance):
+        """Resolve a configured tag, preferring explicit legacy mappings."""
+        self.ensure_one()
+        configured = {
+            name.strip().upper()
+            for name in instance.gift_card_redemption_tag_ids.mapped("name")
+            if name
+        }
+        exact, aliases = set(), set()
+        for name in self.tag_ids.mapped("name"):
+            normalized = (name or "").strip().upper()
+            if normalized in configured:
+                exact.add(normalized)
+            else:
+                legacy = re.fullmatch(r"(GIFT[1-9][0-9]*)[A-Z]+", normalized)
+                if legacy and legacy[1] in configured:
+                    aliases.add(legacy[1])
+
+        candidates = exact | aliases
+        if not candidates:
             return False
-        gc_names = {name.strip().upper() for name in gc_tags.mapped('name')}
-        order_names = {name.strip().upper() for name in self.tag_ids.mapped('name')}
-        return bool(gc_names & order_names)
+        values = {self._parse_wholesale_value_from_tag(name) for name in candidates}
+        legacy_exact = {
+            name for name in exact if not re.fullmatch(r"GIFT[1-9][0-9]*", name)
+        }
+        if len(values) != 1 or len(legacy_exact) > 1:
+            raise UserError(_("Conflicting gift card redemption tags. Review the order tags before importing."))
+        return next(iter(legacy_exact or exact or aliases))
+
+    def _is_gift_card_redemption_order(self, instance):
+        return bool(self._gift_card_redemption_tag(instance))
 
     @staticmethod
     def _parse_wholesale_value_from_tag(tag_name):
@@ -1703,20 +1721,12 @@ class SaleOrder(models.Model):
         * **Revenue line** (positive) – credits the configured Revenue account
           when invoiced (via ``is_gift_card_revenue_line``).
 
-        The wholesale value is parsed from the first matching gift-card tag.
+        Use the resolved configured tag for both the value and product mapping.
         """
-        if not self._is_gift_card_redemption_order(instance):
+        matched_tag = self._gift_card_redemption_tag(instance)
+        if not matched_tag:
             return
-        # Find the matching tag and parse wholesale value
-        gc_tags = instance.gift_card_redemption_tag_ids
-        gc_names = {name.strip().upper() for name in gc_tags.mapped('name')}
-        wholesale_value = 0.0
-        matched_tag = False
-        for tag in self.tag_ids:
-            if tag.name.strip().upper() in gc_names:
-                matched_tag = tag.name
-                wholesale_value = self._parse_wholesale_value_from_tag(tag.name)
-                break
+        wholesale_value = self._parse_wholesale_value_from_tag(matched_tag)
         if wholesale_value <= 0.0:
             _logger.warning(
                 "Gift card redemption detected on order %s but could not "

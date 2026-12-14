@@ -95,3 +95,44 @@ class TestShopifyGiftCardRedemptionMapping(PayoutTestCase):
         with self.assertRaises(UserError), self.cr.savepoint():
             order._create_gift_card_deferred_revenue_lines(self.instance)
         self.assertFalse(order.order_line)
+
+    def generic_tag(self):
+        tag = self.env["crm.tag"].create({"name": "GIFT135"})
+        self.instance.gift_card_redemption_tag_ids += tag
+        return tag
+
+    def test_canonical_tag_maps_new_and_unconfigured_legacy_variants(self):
+        canonical = self.generic_tag()
+        self.env["shopify.gift.card.redemption.mapping.ept"].create({
+            "instance_id": self.instance.id, "tag_id": canonical.id,
+            "product_id": self.specific.id,
+        })
+        legacy = self.env["crm.tag"].create({"name": "gift135b"})
+        for tag in (canonical, legacy, canonical | legacy):
+            order = self.order(tag)
+            order._create_gift_card_deferred_revenue_lines(self.instance)
+            self.assertEqual(order.order_line.product_id, self.specific)
+            self.assertEqual(sorted(order.order_line.mapped("price_unit")), [-135, 135])
+
+    def test_legacy_exact_mapping_wins_when_both_tags_are_present(self):
+        canonical = self.generic_tag()
+        self.mapping()
+        order = self.order(canonical | self.tag)
+        order._create_gift_card_deferred_revenue_lines(self.instance)
+        self.assertEqual(order.order_line.product_id, self.specific)
+        self.assertEqual(sorted(order.order_line.mapped("price_unit")), [-135, 135])
+
+    def test_unconfigured_generic_and_finance_tags_do_not_recognize_redemption(self):
+        tags = self.env["crm.tag"].create([{"name": "GIFT135"}, {"name": "A_Finance"}])
+        order = self.order(tags)
+        order._create_gift_card_deferred_revenue_lines(self.instance)
+        self.assertFalse(order.order_line)
+
+    def test_multiple_configured_denominations_raise_before_adding_lines(self):
+        canonical = self.generic_tag()
+        other = self.env["crm.tag"].create({"name": "GIFT110"})
+        self.instance.gift_card_redemption_tag_ids += other
+        order = self.order(canonical | other)
+        with self.assertRaises(UserError), self.cr.savepoint():
+            order._create_gift_card_deferred_revenue_lines(self.instance)
+        self.assertFalse(order.order_line)
