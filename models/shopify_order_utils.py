@@ -3,6 +3,7 @@
 
 from copy import deepcopy
 from datetime import datetime, timezone
+import re
 
 
 def is_removed_order_line(line):
@@ -156,6 +157,30 @@ def get_shopify_discount_codes(order_response, stored_codes=None):
             unique_codes.append(code)
             seen.add(normalized_code)
     return unique_codes
+
+
+def get_gift_card_variant_prefix(redemption_tag, discount_codes):
+    """Select a SKU prefix only after a configured redemption tag was matched."""
+    tag = re.fullmatch(r"GIFT([1-9][0-9]*)([A-Z]*)", (redemption_tag or "").strip().upper())
+    if not tag:
+        return None
+    variants = set()
+    for code in discount_codes:
+        # Only the prefix identifies the accounting product; the redemption
+        # token is opaque and must not affect selection.
+        prefix, separator, token = code.strip().upper().partition("-")
+        if separator and not token:
+            continue
+        match = re.fullmatch(r"(GIFT([1-9][0-9]*)([A-Z]*))", prefix)
+        if not match:
+            continue
+        if match[2] != tag[1] or (tag[2] and match[3] and match[3] != tag[2]):
+            raise ValueError("discount does not match the configured redemption tag")
+        if match[3]:
+            variants.add(match[1])
+    if len(variants) > 1:
+        raise ValueError("multiple gift card discount prefixes")
+    return next(iter(variants), None)
 
 
 def get_shopify_discount_applications(order_response):

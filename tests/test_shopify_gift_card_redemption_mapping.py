@@ -136,3 +136,58 @@ class TestShopifyGiftCardRedemptionMapping(PayoutTestCase):
         with self.assertRaises(UserError), self.cr.savepoint():
             order._create_gift_card_deferred_revenue_lines(self.instance)
         self.assertFalse(order.order_line)
+
+    def test_code_selects_specific_product_and_tag_sets_accounting_amount(self):
+        canonical = self.generic_tag()
+        self.specific.default_code = "GIFT135B"
+        order = self.order(canonical)
+        order._create_gift_card_deferred_revenue_lines(self.instance, {
+            "discount_codes": [{"code": "gift135b-test_token", "amount": "269.00"}],
+        })
+        self.assertEqual(order.order_line.product_id, self.specific)
+        self.assertEqual(sorted(order.order_line.mapped("price_unit")), [-135, 135])
+        self.assertFalse(order.order_line.tax_id)
+        order.action_confirm()
+        self.assertFalse(order.picking_ids)
+        invoice = order.with_context(default_journal_id=self.sales_journal.id)._create_invoices()
+        invoice.action_post()
+        self.assertEqual(invoice.invoice_line_ids.product_id, self.specific)
+        self.assertEqual(invoice.amount_total, 0)
+        self.assertEqual(invoice.invoice_line_ids.filtered(
+            lambda line: line.account_id == self.deferred).balance, 135)
+        self.assertEqual(invoice.invoice_line_ids.filtered(
+            lambda line: line.account_id == self.revenue).balance, -135)
+        self.assertFalse(invoice.line_ids.filtered(lambda line: line.display_type == "cogs"))
+
+    def test_configured_variant_mapping_takes_precedence_over_internal_reference(self):
+        canonical = self.generic_tag()
+        self.mapping()
+        # A divergent internal reference must not silently replace a configured product.
+        self.generic.default_code = "GIFT135A"
+        order = self.order(canonical)
+        order._create_gift_card_deferred_revenue_lines(self.instance, {
+            "discount_codes": [{"code": "GIFT135A-EXAMPLE"}],
+        })
+        self.assertEqual(order.order_line.product_id, self.specific)
+
+    def test_code_without_approved_tag_does_not_create_entries(self):
+        order = self.order(self.env["crm.tag"].create({"name": "PROMO"}))
+        order._create_gift_card_deferred_revenue_lines(self.instance, {
+            "discount_codes": [{"code": "GIFT135B-EXAMPLE"}],
+        })
+        self.assertFalse(order.order_line)
+
+    def test_missing_or_invalid_variant_stops_before_accounting_entries(self):
+        canonical = self.generic_tag()
+        order = self.order(canonical)
+        payload = {"discount_codes": [{"code": "GIFT135B-EXAMPLE"}]}
+        with self.assertRaises(UserError), self.cr.savepoint():
+            order._create_gift_card_deferred_revenue_lines(self.instance, payload)
+        self.assertFalse(order.order_line)
+        self.env["product.product"].create({
+            "name": "Physical Gift Card", "default_code": "GIFT135B",
+            "type": "consu", "is_storable": True,
+        })
+        with self.assertRaises(UserError), self.cr.savepoint():
+            order._create_gift_card_deferred_revenue_lines(self.instance, payload)
+        self.assertFalse(order.order_line)
