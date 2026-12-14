@@ -191,3 +191,73 @@ class TestShopifyGiftCardRedemptionMapping(PayoutTestCase):
         with self.assertRaises(UserError), self.cr.savepoint():
             order._create_gift_card_deferred_revenue_lines(self.instance, payload)
         self.assertFalse(order.order_line)
+
+    def prefix_mapping(self, prefix=" GIFT135B ", product=None, **kwargs):
+        return self.env["shopify.gift.card.redemption.mapping.ept"].create({
+            "instance_id": self.instance.id,
+            "discount_code_prefix": prefix,
+            "product_id": (product or self.specific).id,
+            **kwargs,
+        })
+
+    def test_explicit_prefix_selects_service_instead_of_stock_sku(self):
+        canonical = self.generic_tag()
+        physical = self.env["product.product"].create({
+            "name": "Physical Gift Card", "default_code": "GIFT135B",
+            "type": "consu", "is_storable": True,
+        })
+        self.specific.default_code = "GIFT135B-REDEEM"
+        mapping = self.prefix_mapping(" gift135b ")
+        self.assertEqual(mapping.discount_code_prefix, "GIFT135B")
+        order = self.order(canonical)
+        order._create_gift_card_deferred_revenue_lines(self.instance, {
+            "discount_codes": [{"code": "gift135b-EXAMPLE"}],
+        })
+        self.assertEqual(order.order_line.product_id, self.specific)
+        self.assertTrue(physical.is_storable)
+        self.assertEqual(physical.default_code, "GIFT135B")
+        self.assertEqual(order.amount_total, 0)
+        order.action_confirm()
+        self.assertFalse(order.picking_ids)
+        invoice = order.with_context(default_journal_id=self.sales_journal.id)._create_invoices()
+        invoice.action_post()
+        self.assertEqual(invoice.invoice_line_ids.product_id, self.specific)
+        self.assertEqual(invoice.invoice_line_ids.filtered(
+            lambda line: line.account_id == self.deferred).balance, 135)
+        self.assertEqual(invoice.invoice_line_ids.filtered(
+            lambda line: line.account_id == self.revenue).balance, -135)
+        self.assertFalse(invoice.line_ids.filtered(lambda line: line.display_type == "cogs"))
+
+    def test_multiple_variant_prefixes_keep_independent_products(self):
+        canonical = self.generic_tag()
+        self.mapping()
+        self.prefix_mapping("GIFT135A", self.generic)
+        prefix_b = self.prefix_mapping("GIFT135B", self.specific)
+        prefix_b.write({"discount_code_prefix": " gift135c "})
+        self.assertEqual(prefix_b.discount_code_prefix, "GIFT135C")
+        for prefix, product in (("GIFT135A", self.generic), ("GIFT135C", self.specific)):
+            order = self.order(canonical)
+            order._create_gift_card_deferred_revenue_lines(self.instance, {
+                "discount_codes": [{"code": prefix + "-EXAMPLE"}],
+            })
+            self.assertEqual(order.order_line.product_id, product)
+
+    def test_prefix_requires_eligible_order_tag(self):
+        self.prefix_mapping()
+        order = self.order(self.env["crm.tag"].create({"name": "A_Finance"}))
+        order._create_gift_card_deferred_revenue_lines(self.instance, {
+            "discount_codes": [{"code": "GIFT135B-EXAMPLE"}],
+        })
+        self.assertFalse(order.order_line)
+
+    def test_prefix_mapping_rejects_full_code_tag_and_stocked_product(self):
+        physical = self.env["product.product"].create({
+            "name": "Physical Card", "type": "consu", "is_storable": True,
+        })
+        for kwargs in (
+            {"prefix": "GIFT135B-EXAMPLE"},
+            {"tag_id": self.tag.id},
+            {"product": physical},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValidationError), self.cr.savepoint():
+                self.prefix_mapping(**kwargs)
