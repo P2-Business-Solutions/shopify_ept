@@ -31,6 +31,7 @@ from .shopify_order_utils import (
     filter_importable_order_lines,
     is_cash_only_shopify_order,
     find_matching_shopify_tag,
+    get_gift_card_variant_prefix,
     get_shopify_discount_allocations_by_line_id,
     get_shopify_discount_applications,
     get_shopify_discount_codes,
@@ -1187,7 +1188,7 @@ class SaleOrder(models.Model):
         # self.set_fulfilment_order_id_and_fulfillment_line_id(order, instance, order_response)
 
         # Gift-card redemption: add DR → Sales transfer lines
-        order._create_gift_card_deferred_revenue_lines(instance)
+        order._create_gift_card_deferred_revenue_lines(instance, order_response)
 
         # Discount-code mappings are order-level analytic assignments. Apply
         # the mapping after every line type has been created so product,
@@ -1710,7 +1711,7 @@ class SaleOrder(models.Model):
         match = re.search(r'(\d+)', tag_name or '')
         return float(match.group(1)) if match else 0.0
 
-    def _create_gift_card_deferred_revenue_lines(self, instance):
+    def _create_gift_card_deferred_revenue_lines(self, instance, order_response=None):
         """Add a balancing pair of lines to transfer revenue from Deferred
         Revenue to Sales for a gift-card redemption order.
 
@@ -1721,7 +1722,8 @@ class SaleOrder(models.Model):
         * **Revenue line** (positive) – credits the configured Revenue account
           when invoiced (via ``is_gift_card_revenue_line``).
 
-        Use the resolved configured tag for both the value and product mapping.
+        Use the configured tag for the amount. A variant discount prefix,
+        when present, selects the accounting-only product.
         """
         matched_tag = self._gift_card_redemption_tag(instance)
         if not matched_tag:
@@ -1734,10 +1736,20 @@ class SaleOrder(models.Model):
                 self.name)
             return
 
-        sale_order_line_obj = self.env["sale.order.line"]
-        mapped_product = self.env["shopify.gift.card.redemption.mapping.ept"]._product_for_tag(
-            instance, matched_tag,
+        codes = get_shopify_discount_codes(
+            order_response,
+            self.shopify_discount_codes if order_response is None else None,
         )
+        try:
+            prefix = get_gift_card_variant_prefix(matched_tag, codes)
+        except ValueError:
+            # Do not disclose a complete redeemed code in an error or in logs.
+            raise UserError(_("Gift card discount codes conflict with the redemption tag. "
+                              "Review this order before importing.")) from None
+        sale_order_line_obj = self.env["sale.order.line"]
+        mappings = self.env["shopify.gift.card.redemption.mapping.ept"]
+        mapped_product = (mappings._product_for_discount_prefix(instance, prefix) if prefix
+                          else mappings._product_for_tag(instance, matched_tag))
         gift_product = mapped_product or instance.gift_card_product_id
         uom_id = gift_product.uom_id.id if gift_product else False
 

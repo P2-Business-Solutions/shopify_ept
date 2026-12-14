@@ -228,6 +228,30 @@ class TestShopifyOrderUtils(unittest.TestCase):
             {},
         )
 
+    def test_gift_card_variant_uses_only_the_discount_code_prefix(self):
+        payload = {"discount_codes": [{"code": "PROMO-20"}, {"code": " gift110b-test_42 "}],
+                   "discount_applications": [{"code": "GIFT110B-TEST_42"}]}
+        codes = UTILS.get_shopify_discount_codes(payload)
+        self.assertEqual(UTILS.get_gift_card_variant_prefix(" Gift110 ", codes), "GIFT110B")
+
+    def test_gift_card_variant_requires_recognized_tag_and_variant_code(self):
+        for tag, codes in (
+            (None, ["GIFT110B-EXAMPLE"]),
+            ("FINANCE", ["GIFT110B-EXAMPLE"]),
+            ("GIFT110", ["PROMO-20", "GIFT110-EXAMPLE"]),
+        ):
+            with self.subTest(tag=tag, codes=codes):
+                self.assertIsNone(UTILS.get_gift_card_variant_prefix(tag, codes))
+
+    def test_gift_card_variant_rejects_conflicts(self):
+        for tag, codes in (
+            ("GIFT110", ["GIFT135B-EXAMPLE"]),
+            ("GIFT110A", ["GIFT110B-EXAMPLE"]),
+            ("GIFT110", ["GIFT110A-EXAMPLE", "GIFT110B-EXAMPLE"]),
+        ):
+            with self.subTest(tag=tag, codes=codes), self.assertRaises(ValueError):
+                UTILS.get_gift_card_variant_prefix(tag, codes)
+
 
 if __name__ == "__main__":
     unittest.main()
