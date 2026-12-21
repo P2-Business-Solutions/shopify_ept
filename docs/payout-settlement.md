@@ -197,3 +197,46 @@ alone does not keep a finished payout in those views. The form and bulk actions
 record their latest timestamp/result and report completed and blocked work.
 New open-period payouts still generate statement lines for the usual reconciliation
 workflow.
+
+## Historical Shop Cash already cleared at migration
+
+Version `18.0.3.69` adds **Review Historical Shop Cash** for accounting managers.
+Upgrading alone leaves every payout unchanged. Use the action on a partially
+processed payout with a validation warning, zero open transactions and no linked
+settlement. The normal Shop Cash workflow remains available for current sales.
+
+The review covers company-currency Shop Cash credits itemized by order. Each
+credit must already match one debit on the same posted miscellaneous entry.
+The entry must be dated on the payout date and reference the Shopify payout ID.
+Each debit label must identify its balance transaction and the corresponding
+A2000 payment numbers (for example, `Shop Cash 1234 | P111, P112`). The entry
+must credit the Shopify journal's clearing asset once for the historical total.
+Each remaining credit must reconcile directly to a paid Shop Cash receipt for
+the correct store and order. The payout outflow must already reconcile in full
+to one deposit in the configured bank. Split matches, reversals, missing evidence,
+unrecognized accounts and refund debits require separate accounting review.
+
+1. Compare the A2000 payment applications to the paid invoices and Shopify order
+   breakdown. Confirm that these receipts were included in opening balances.
+   The connector relies on the manager for the original A2000 document review.
+2. Select the clearing entry, the Shopify clearing asset and the first day of
+   live accounting. Paste the reviewed pre-cutover rows as plain CSV with the
+   header. Use the payment date in ISO format. Omit Odoo payments from the CSV.
+
+   ```csv
+   balance_id,order_id,invoice,receipt,date,amount,currency,status
+   1234,123,12345,P111,2026-07-30,30.00,USD,PAID
+   1234,124,12346,P112,2026-07-31,41.91,USD,PAID
+   ```
+
+3. Choose **Verify and Link Existing Settlement**. The review checks all order
+   allocations and normal payout totals, reserves each receipt and payment once,
+   and links the existing settlement. Any failure rolls the entire action back.
+   Confirm **Validated** and **Bank Matched**. The **Historical Shop Cash** tab
+   retains the allocation evidence and reviewer. The payout log records a
+   fingerprint of the reviewed sources and matches.
+
+Reprocessing a reviewed payout rechecks the existing matches without resetting
+the journal. If the source breakdown or reconciliation changes, review the
+original documents before proceeding. No sales, refunds, payments, stock moves
+or journal entries are created by the review.

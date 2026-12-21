@@ -455,7 +455,7 @@ class TestShopCashSettlement(PayoutTestCase):
         payout._check_shop_cash_reconciliation(payout.payout_transaction_ids.filtered('shop_cash_kind'), self._statement_lines(payout))
         self.assertIn('does not balance', payout.reimport_reconciliation_issue)
 
-    def _legacy_payout_with_bank_matched_transfer(self, settlement_date=None):
+    def _configure_reimport_bank(self):
         transit = self.env['account.account'].create({'name': 'Reimport Transit', 'code': 'SCRTRANS',
             'account_type': 'asset_current', 'reconcile': True, 'company_ids': [Command.set(self.env.company.ids)]})
         bank_account = self.journal.default_account_id.copy({'code': 'SCRBANK'})
@@ -464,6 +464,10 @@ class TestShopCashSettlement(PayoutTestCase):
         transfer_journal = self.env['account.journal'].create({'name': 'Reimport Transfers', 'type': 'general', 'code': 'SCRT'})
         self.instance.write({'shopify_payout_bank_journal_id': bank.id, 'shopify_payout_transit_account_id': transit.id,
             'shopify_payout_transfer_journal_id': transfer_journal.id})
+        return bank, transit, transfer_journal
+
+    def _legacy_payout_with_bank_matched_transfer(self, settlement_date=None):
+        bank, transit, _journal = self._configure_reimport_bank()
         order, invoice = self._order('bank-matched-reimport')
         cash = self._payment(order, 40, 'bank-matched-cash', invoice=invoice)
         payout = self._cash_payout('bank-matched-credit', [{'order_transaction_id': 'bank-matched-cash', 'amount': '40'}])
@@ -481,6 +485,180 @@ class TestShopCashSettlement(PayoutTestCase):
         statement.action_undo_reconciliation()
         self._book_counterpart(statement, self.revenue)
         return payout, cash, bank_line
+
+    def _migration_credit(self, include_outflow=True):
+        """A mixed Shop Cash credit already cleared via a manual migration entry."""
+        self.env.user.groups_id |= self.env.ref('account.group_account_manager')
+        bank, transit, journal = self._configure_reimport_bank()
+        (bank | journal).autocheck_on_post = True
+        self.instance.transaction_line_ids = [Command.create({
+            'transaction_type': 'payout', 'account_id': transit.id})]
+        web_asset = self.journal.default_account_id
+        web_asset.name = 'WEB CC'
+        order, invoice = self._order('124', 40)
+        payment = self._payment(order, 40, '123456', invoice=invoice)
+        payout = self._cash_payout('900001', [
+            {'order': {'id': '123'}, 'amount': '30.00'},
+            {'order': {'id': order.shopify_order_id}, 'amount': '40.00'},
+        ])
+        credit = payout.payout_transaction_ids.filtered('shop_cash_kind')
+        credit.transaction_id = '1234'
+        if include_outflow:
+            payout.payout_transaction_ids = [Command.create({
+                'transaction_type': 'payout', 'transaction_id': '1235', 'amount': -70,
+                'net_amount': -70, 'currency_id': payout.currency_id.id, 'is_remaining_statement': True})]
+        payout.generate_bank_statement()
+        statement = self._statement_lines(payout).filtered(lambda row: row.payout_line_id == credit)
+        bridge = self.env['account.move'].create({
+            'move_type': 'entry', 'journal_id': journal.id, 'date': payout.payout_date,
+            'ref': 'Shop Cash clearing | Shopify payout ' + payout.payout_reference_id,
+            'line_ids': [
+                Command.create({'name': 'Shop Cash 1234 | mixed credit | P111',
+                                'account_id': transit.id, 'debit': 70}),
+                Command.create({'name': 'A2000 WEB CC receipts', 'account_id': web_asset.id, 'credit': 30}),
+                Command.create({'name': payment.name, 'account_id': self.outstanding.id, 'credit': 40}),
+            ]})
+        bridge.action_post()
+        self._ledger_reconcile(payout, statement.id, bridge.line_ids.filtered(
+            lambda line: line.account_id == transit).ids)
+        (payment._seek_for_lines()[0] | bridge.line_ids.filtered(
+            lambda line: line.account_id == self.outstanding)).reconcile()
+        outflow = self._statement_lines(payout) - statement
+        deposit = self.env['account.bank.statement.line']
+        if include_outflow:
+            deposit = deposit.create({
+                'journal_id': bank.id, 'date': payout.payout_date, 'amount': payout.amount,
+                'payment_ref': 'Shopify payout ' + payout.payout_reference_id,
+                'counterpart_account_id': transit.id})
+            (outflow | deposit).line_ids.filtered(lambda line: line.account_id == transit).reconcile()
+        self._process(payout)
+        self.assertEqual(payout.state, 'partially_processed')
+        self.assertIn('missing Shop Cash order', payout.reimport_reconciliation_issue)
+        self.assertFalse(payout.unreconciled_transaction_count)
+        cutover = payout.payout_date - timedelta(days=1)
+        receipt_date = cutover - timedelta(days=1)
+        wizard = self.env['shopify.shop.cash.migration.ept'].create({
+            'payout_id': payout.id, 'move_id': bridge.id, 'account_id': web_asset.id,
+            'cutover_date': cutover,
+            'receipts': 'balance_id,order_id,invoice,receipt,date,amount,currency,status\n'
+                        f'1234,123,12345,P111,{receipt_date},30.00,{payout.currency_id.name},PAID'})
+        return wizard, outflow, deposit
+
+    def test_migration_credit_preserves_ledger_and_bank_match_on_retry(self):
+        wizard, outflow, deposit = self._migration_credit()
+        payout = wizard.payout_id
+        models = ('account.move', 'account.payment', 'sale.order', 'account.partial.reconcile')
+        counts = [self.env[model].search_count([]) for model in models]
+        items = (payout.payout_statement_line_ids.move_id | deposit.move_id | wizard.move_id).line_ids
+        matches = items.matched_debit_ids | items.matched_credit_ids
+        wizard.action_apply()
+        self.assertEqual(payout.state, 'validated')
+        self.assertEqual(payout.settlement_move_id, outflow.move_id)
+        self.assertEqual(payout.settlement_status, 'matched')
+        self.assertEqual(payout.settlement_bank_line_ids, deposit)
+        self.assertFalse(payout.reimport_reconciliation_issue)
+        evidence = payout.shop_cash_match_ids
+        self.assertTrue(evidence)
+        with patch.object(type(payout), '_reset_generic_shop_cash_statement') as reset:
+            self.assertTrue(payout._reprocess_imported_bank_statement())
+            reset.assert_not_called()
+        payout.action_create_settlement_transfer()
+        self.assertEqual(payout.shop_cash_match_ids, evidence)
+        self.assertEqual(payout.settlement_status, 'matched')
+        self.assertEqual(payout.settlement_move_id, outflow.move_id)
+        self.assertEqual(items.matched_debit_ids | items.matched_credit_ids, matches)
+        self.assertEqual([self.env[model].search_count([]) for model in models], counts)
+
+    def test_migration_credit_requires_exact_historical_receipt(self):
+        wizard, _outflow, _deposit = self._migration_credit()
+        original = wizard.receipts
+        day_before = wizard.cutover_date - timedelta(days=1)
+        for old, new in (('30.00', '30.01'), ('P111', 'P112'), (',123,', ',125,'),
+                         (day_before.isoformat(), wizard.cutover_date.isoformat())):
+            with self.subTest(changed=new):
+                wizard.receipts = original.replace(old, new)
+                with self.assertRaises(UserError):
+                    wizard.action_apply()
+                self.assertFalse(wizard.payout_id.settlement_move_id)
+                self.assertFalse(wizard.payout_id.shop_cash_match_ids)
+                self.assertNotEqual(wizard.payout_id.state, 'validated')
+
+    def test_migration_credit_requires_payment_match_for_current_order(self):
+        wizard, _outflow, _deposit = self._migration_credit()
+        entry = wizard.move_id.line_ids.filtered(lambda line: line.account_id == self.outstanding)
+        self.assertTrue(entry.reconciled)
+        entry.remove_move_reconcile()
+        with self.assertRaises(UserError):
+            wizard.action_apply()
+        self.assertFalse(entry.reconciled)
+        self.assertFalse(wizard.payout_id.settlement_move_id)
+
+    def test_migration_credit_cannot_create_a_missing_transfer(self):
+        wizard, _outflow, _deposit = self._migration_credit(include_outflow=False)
+        moves = self.env['account.move'].search_count([])
+        with self.assertRaises(UserError):
+            wizard.action_apply()
+        self.assertFalse(wizard.payout_id.settlement_move_id)
+        self.assertEqual(self.env['account.move'].search_count([]), moves)
+
+    def test_migration_credit_requires_actual_bank_deposit_match(self):
+        wizard, outflow, _deposit = self._migration_credit()
+        outflow.line_ids.remove_move_reconcile()
+        with self.assertRaises(UserError):
+            wizard.action_apply()
+        self.assertFalse(wizard.payout_id.settlement_move_id)
+
+    def test_migration_credit_rechecks_identity_even_when_total_is_unchanged(self):
+        wizard, _outflow, _deposit = self._migration_credit()
+        wizard.action_apply()
+        credit = wizard.payout_id.payout_transaction_ids.filtered('shop_cash_kind')
+        first, second = credit.shop_cash_allocations
+        credit.shop_cash_allocations = [dict(first, order_id='125'), second]
+        with self.assertRaises(UserError):
+            wizard.payout_id.validate_statement()
+        with self.assertRaises(UserError):
+            wizard.payout_id.action_create_settlement_transfer()
+
+    def test_migration_credit_rechecks_bridge_reversal(self):
+        wizard, _outflow, _deposit = self._migration_credit()
+        wizard.action_apply()
+        bridge = wizard.move_id
+        reversal = bridge._reverse_moves([{'date': bridge.date}], cancel=False)
+        reversal.action_post()
+        self.assertEqual(wizard.payout_id.settlement_status, 'review')
+        with self.assertRaises(UserError):
+            wizard.payout_id.validate_statement()
+
+    def test_migration_credit_refuses_duplicate_receipts_and_accepts_exact_cents(self):
+        wizard, _outflow, _deposit = self._migration_credit()
+        header, values = wizard.receipts.splitlines()
+        wizard.receipts = header + '\n' + values.replace('30.00', '41.91')
+        self.assertEqual(wizard._parse_receipts()['123']['amount'], 41.91)
+        wizard.receipts += '\n' + values.replace(',123,', ',125,')
+        with self.assertRaises(UserError):
+            wizard.action_apply()
+        self.assertFalse(wizard.payout_id.shop_cash_match_ids)
+
+    def test_migration_credit_blocks_duplicate_cash_after_later_order_import(self):
+        wizard, _outflow, _deposit = self._migration_credit()
+        wizard.action_apply()
+        wizard.action_apply()
+        self.assertEqual(len(wizard.payout_id.shop_cash_match_ids), 2)
+        later, _invoice = self._order('123', 30)
+        with self.assertRaisesRegex(UserError, 'historical receipt'):
+            later._build_shopify_cash_plan()
+        with self.assertRaises(UserError):
+            wizard.payout_id._reprocess_imported_bank_statement()
+
+    def test_migration_credit_flags_a_broken_match_without_repairing_it(self):
+        wizard, _outflow, _deposit = self._migration_credit()
+        wizard.action_apply()
+        item = wizard.move_id.line_ids.filtered(lambda row: row.account_id == self.outstanding)
+        item.remove_move_reconcile()
+        self.assertEqual(wizard.payout_id.settlement_status, 'review')
+        with self.assertRaises(UserError):
+            wizard.payout_id.process_bank_statement()
+        self.assertFalse(item.reconciled)
 
     def test_repair_preserves_existing_transfer_and_bank_match(self):
         payout, cash, bank_line = self._legacy_payout_with_bank_matched_transfer()

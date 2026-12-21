@@ -44,6 +44,7 @@ class TestShopifyPayoutReview(unittest.TestCase):
                                     reconciled=False, amount_currency=97,
                                     currency_id=SimpleNamespace(compare_amounts=lambda a, b: a - b))
         self.payout = SimpleNamespace(
+            _migration_needs_review=lambda: False,
             settlement_line_id=self.line, settlement_bank_journal_id=object(),
             settlement_move_id=SimpleNamespace(state='posted', reversal_move_ids=Records()),
             payout_statement_line_ids=Records([self.source]),
@@ -54,6 +55,10 @@ class TestShopifyPayoutReview(unittest.TestCase):
     def _status(self):
         namespace['_compute_settlement_status'](self.payouts)
         return self.payout.settlement_status
+
+    def test_invalid_migration_requires_review_even_with_checked_statements(self):
+        self.payout._migration_needs_review = lambda: True
+        self.assertEqual(self._status(), 'review')
 
     def test_source_review_can_be_required_and_cleared(self):
         self.assertEqual(self._status(), 'pending')

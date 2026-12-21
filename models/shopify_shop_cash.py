@@ -114,8 +114,8 @@ class ShopifyShopCash(models.Model):
             raise UserError(transaction.shop_cash_detail_error or _('Reimport this payout to retrieve the Shop Cash order breakdown.'))
         return orders
 
-    def _resolve_shop_cash_payments(self, transaction):
-        """Resolve complete allocations; never select payments by amount alone."""
+    def _checked_shop_cash_entries(self, transaction):
+        """Apply the same source and currency checks to both reconciliation paths."""
         self.ensure_one()
         kind = transaction.shop_cash_kind
         if kind not in ('shop_cash_credit', 'shop_cash_refund_debit'):
@@ -144,6 +144,14 @@ class ShopifyShopCash(models.Model):
                 raise ValueError('Shop Cash gross, fee and net amounts do not balance.')
         except (ValueError, KeyError, TypeError) as error:
             raise UserError(str(error)) from error
+        return entries
+
+    def _resolve_shop_cash_payments(self, transaction):
+        """Resolve complete allocations; never select payments by amount alone."""
+        entries = self._checked_shop_cash_entries(transaction)
+        currency = self.currency_id
+        direction = 'inbound' if transaction.shop_cash_kind == 'shop_cash_credit' else 'outbound'
+        sign = 1 if direction == 'inbound' else -1
         payment_obj = self.env['account.payment']
         resolved, used = [], payment_obj
         identities = set()

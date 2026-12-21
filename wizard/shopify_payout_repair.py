@@ -258,6 +258,8 @@ class ShopifyPayoutRepair(models.Model):
             orders = self.env['sale.order']
             evidence = {}
             try:
+                if transaction.shop_cash_kind and transaction in transaction.payout_id._check_shop_cash_migration():
+                    continue
                 orders = (transaction.payout_id._shop_cash_orders_for_preview(transaction)
                           if transaction.shop_cash_kind else transaction._repair_order())
                 cash_only_order = False

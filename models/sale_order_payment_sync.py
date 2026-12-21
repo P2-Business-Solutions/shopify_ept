@@ -328,6 +328,10 @@ class SaleOrderPaymentSync(models.Model):
 
     def _build_shopify_cash_plan(self, repair=False, allow_invoice_receipt=False, source=None):
         self.ensure_one()
+        if self.env['shopify.shop.cash.match.ept'].sudo().search_count([
+                ('instance_id', '=', self.shopify_instance_id.id), ('order_ref', '=', self.shopify_order_id),
+                ('receipt', '!=', False)]):
+            raise UserError(_('Shop Cash on this order was cleared from a historical receipt. Review it before recording cash.'))
         if self.env['shopify.refund.reference.ept'].search_count([
                 ('instance_id', '=', self.shopify_instance_id.id), ('source_order_id', '=', self.shopify_order_id)]):
             raise UserError(_('This order has reviewed refunds linked directly to payout statements. '

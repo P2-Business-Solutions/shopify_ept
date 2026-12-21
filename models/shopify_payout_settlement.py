@@ -90,6 +90,13 @@ class ShopifyPayoutSettlement(models.Model):
         'settlement_line_id.currency_id.rounding',
         'payout_statement_line_ids.is_reconciled', 'payout_statement_line_ids.move_id.checked',
         'payout_statement_line_ids.move_id.state',
+        'shop_cash_match_ids.move_id.state', 'shop_cash_match_ids.move_id.checked',
+        'shop_cash_match_ids.move_id.reversal_move_ids.state',
+        'shop_cash_match_ids.move_id.line_ids.matched_credit_ids',
+        'shop_cash_match_ids.move_id.line_ids.matched_debit_ids',
+        'shop_cash_match_ids.payment_id.state', 'shop_cash_match_ids.payment_id.move_id.reversal_move_ids.state',
+        'shop_cash_match_ids.transaction_id.shop_cash_allocations',
+        'shop_cash_match_ids.transaction_id.shop_cash_kind',
     )
     def _compute_settlement_status(self):
         for payout in self:
@@ -110,7 +117,7 @@ class ShopifyPayoutSettlement(models.Model):
             move = payout.settlement_move_id
             if not move:
                 payout.settlement_status = 'not_created'
-            elif (move.state != 'posted' or not line
+            elif (move.state != 'posted' or not line or payout._migration_needs_review()
                   or not payout.payout_statement_line_ids
                   or payout.payout_statement_line_ids.filtered(
                       lambda statement: not statement.is_reconciled or not statement.move_id.checked
@@ -144,6 +151,7 @@ class ShopifyPayoutSettlement(models.Model):
         currency = self.currency_id
         if not currency:
             raise UserError(_('The payout currency is missing.'))
+        migrated = self._check_shop_cash_migration()
         transactions = self.payout_transaction_ids.filtered(
             lambda row: not currency.is_zero(row.amount))
         if not transactions:
@@ -167,7 +175,7 @@ class ShopifyPayoutSettlement(models.Model):
             if (linked.shopify_transaction_type != transaction.transaction_type
                     or (transaction.currency_id and transaction.currency_id != currency)):
                 raise UserError(_('A payout transaction has an inconsistent type or currency.'))
-            if transaction.shop_cash_kind:
+            if transaction.shop_cash_kind and transaction not in migrated:
                 self._check_shop_cash_reconciliation(transaction, linked)
         if statements.filtered(lambda row: row.payout_line_id not in self.payout_transaction_ids):
             raise UserError(_('The payout contains statement lines without a matching payout transaction.'))
@@ -240,6 +248,8 @@ class ShopifyPayoutSettlement(models.Model):
                 ('shopify_settlement_reference', '=', payout.payout_reference_id),
             ], limit=1)
             if existing:
+                if payout.sudo().shop_cash_match_ids:
+                    payout._check_settlement_transactions()
                 if payout.settlement_move_id != existing:
                     raise UserError(_('The settlement entry already exists. Restore its payout link before continuing.'))
                 continue
@@ -252,6 +262,8 @@ class ShopifyPayoutSettlement(models.Model):
                     or payout.currency_id.compare_amounts(sum(liquidity.mapped('amount_currency')), payout.amount)):
                 raise UserError(_('The booked Shopify liquidity entries do not agree to this payout.'))
             balance = sum(liquidity.mapped('balance'))
+            if not outflows and payout.sudo().shop_cash_match_ids:
+                raise UserError(_('A historical Shop Cash payout must reuse its matched bank transfer.'))
             if outflows:
                 move = outflows.move_id
                 transit_line = move.line_ids.filtered(lambda line: line.account_id == transit)
@@ -324,7 +336,8 @@ class ShopifyPayoutSettlement(models.Model):
         for transaction in self.payout_transaction_ids.filtered(
                 lambda row: row.transaction_type in ('charge', 'refund', 'payment_refund') or row.shop_cash_kind):
             if transaction.shop_cash_kind:
-                orders |= transaction.payout_id._shop_cash_orders_for_preview(transaction)
+                if transaction not in transaction.payout_id._check_shop_cash_migration():
+                    orders |= transaction.payout_id._shop_cash_orders_for_preview(transaction)
                 continue
             instance = transaction.payout_id.instance_id
             order = transaction.order_id
