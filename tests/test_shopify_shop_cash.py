@@ -684,6 +684,203 @@ class TestShopCashSettlement(PayoutTestCase):
         self.assertFalse(cash._seek_for_lines()[0].reconciled)
         self.assertIn('Journal entry', payout.reimport_reconciliation_issue)
 
+    def _held_quotation(self, card_state='matched'):
+        """A risk review stopped fulfillment after Shopify captured two tenders."""
+        self.env.user.groups_id |= self.env.ref('account.group_account_manager')
+        partner = self.env['res.partner'].create({
+            'name': 'Held quotation customer', 'property_account_receivable_id': self.receivable.id})
+        self.env['shopify.res.partner.ept'].create({
+            'shopify_instance_id': self.instance.id, 'shopify_customer_id': 'held-customer',
+            'partner_id': partner.id})
+        product = self.env['product.product'].create({
+            'name': 'Held stock item', 'type': 'consu', 'is_storable': True, 'invoice_policy': 'delivery'})
+        workflow = self.env['sale.workflow.process.ept'].create({
+            'name': 'Held quotation', 'journal_id': self.journal.id, 'register_payment': True,
+            'inbound_payment_method_id': self.journal.inbound_payment_method_line_ids[:1].payment_method_id.id})
+        source_id = 'held-quote'
+        common = dict(order_id=source_id, currency=self.env.company.currency_id.name, status='success',
+                      processed_at=fields.Date.today().isoformat() + 'T11:39:00-05:00')
+        events = [
+            dict(common, id='held-card-sale', kind='sale', gateway='shopify_payments', amount='256.49'),
+            dict(common, id='held-shop-cash', kind='capture', gateway='shop_cash', amount='30.00',
+                 parent_id='held-authorization'),
+        ]
+        gateways = self.env['shopify.payment.gateway.ept'].create([
+            {'name': event['gateway'], 'code': event['gateway'], 'shopify_instance_id': self.instance.id}
+            for event in events])
+        order = self.env['sale.order'].create({
+            'name': '#149788', 'partner_id': partner.id, 'shopify_instance_id': self.instance.id,
+            'shopify_order_id': source_id, 'shopify_order_number': '149788', 'shopify_order_status': 'unfulfilled',
+            'is_risky_order': True, 'risk_ids': [Command.create({
+                'name': source_id, 'recommendation': 'investigate', 'score': 0.5})],
+            'auto_workflow_process_id': workflow.id, 'shopify_payment_gateway_id': gateways[-1].id,
+            'is_shopify_multi_payment': True, 'shopify_payment_ids': [Command.create({
+                'workflow_id': workflow.id, 'payment_gateway_id': gateway.id, 'payment_transaction_id': event['id'],
+                'amount': float(event['amount']), 'remaining_refund_amount': float(event['amount'])})
+                for gateway, event in zip(gateways, events)],
+            'order_line': [Command.create({'product_id': product.id, 'product_uom_qty': 1,
+                                            'price_unit': 286.49, 'tax_id': [Command.clear()]})],
+        })
+        payload = dict(id=source_id, name=order.name, order_number=149788, currency=order.currency_id.name,
+                       current_total_price='286.49', financial_status='paid', fulfillment_status=None,
+                       fulfillments=[], refunds=[], cancelled_at=None, test=False, customer={'id': 'held-customer'})
+        card = self.env['account.payment']
+        if card_state != 'missing':
+            # A legacy receipt has the store and transaction ID but no cash-plan metadata.
+            card = card.create({
+                'payment_type': 'inbound', 'partner_type': 'customer', 'partner_id': partner.id,
+                'journal_id': self.journal.id, 'payment_method_line_id': self.journal.inbound_payment_method_line_ids[:1].id,
+                'amount': 256.49, 'currency_id': order.currency_id.id, 'shopify_instance_id': self.instance.id,
+                'shopify_order_transaction_id': events[0]['id'],
+                'memo': 'Shopify sale %s / %s' % (events[0]['id'], order.name)})
+            card.action_post()
+        if card_state in ('matched', 'wrong_charge'):
+            card_payout = self._payout('held-card')
+            card_payout.amount = 253.49
+            card_payout.payout_transaction_ids.filtered(lambda tx: tx.transaction_type == 'charge').write({
+                'order_id': order.id, 'source_order_id': source_id,
+                'source_order_transaction_id': 'other-sale' if card_state == 'wrong_charge' else events[0]['id'],
+                'amount': card.amount, 'net_amount': card_payout.amount, 'currency_id': order.currency_id.id})
+            card_payout.generate_bank_statement()
+            statement = self._statement_lines(card_payout).filtered(lambda line: line.shopify_transaction_type == 'charge')
+            self._ledger_reconcile(card_payout, statement.id, card._seek_for_lines()[0].ids)
+            self.assertTrue(statement.is_reconciled)
+        return order, card, payload, events
+
+    def _held_preview(self, order):
+        action = order.action_preview_shopify_payments()
+        return self.env[action['res_model']].browse(action['res_id'])
+
+    def test_held_quotation_matches_pooled_shop_cash_and_preserves_card_and_hold(self):
+        order, card, payload, events = self._held_quotation()
+        card_move, card_memo = card.move_id, card.memo
+        card_line = card._seek_for_lines()[0]
+        card_match = card_line.matched_credit_ids
+        self.assertTrue(card_match)
+        self.assertFalse(card.shopify_cash_order_id)
+        hold = order.is_on_hold
+        with patch.object(type(order), '_shopify_cash_source', return_value=(payload, events)):
+            preview = self._held_preview(order)
+            self.assertEqual(preview.state, 'preview', preview.preview_html)
+            self.assertIn('quotation', preview.preview_html.lower())
+            plan, = preview.plan_json
+            self.assertEqual(plan['mode'], 'prepayment')
+            self.assertTrue(plan['held_quotation'])
+            self.assertEqual({e['id']: e['payment_id'] for e in plan['events']},
+                             {events[0]['id']: card.id, events[1]['id']: False})
+            self.assertFalse(plan['replace_ids'] or plan['credits'])
+            self.assertFalse(order.shopify_payment_audit_ids)
+            preview.action_apply()
+            payments = order.shopify_payment_audit_ids.payment_ids
+            self.assertIn(card, payments)
+            cash = payments - card
+            self.assertEqual(len(cash), 1)
+            self.assertEqual(cash.shopify_order_transaction_id, events[1]['id'])
+            self.assertEqual(cash.shopify_cash_gateway, 'shop_cash')
+            self.assertEqual(cash.shopify_cash_kind, 'capture')
+            self.assertEqual(cash.shopify_cash_order_id, order)
+            self.assertEqual(cash.amount, 30)
+            self.assertFalse(cash._seek_for_lines()[0].reconciled)
+            self._held_preview(order).action_apply()
+            self.assertEqual(len(order.shopify_payment_audit_ids), 1)
+
+        # The pooled credit is itemized by order, without capture IDs. Only the
+        # $30 Shop Cash leg of the held order belongs in this group of nine.
+        entries = [{'order': {'id': order.shopify_order_id}, 'amount': '30.00'}]
+        expected = cash
+        for index, amount in enumerate((35, 30, 50, 85, 60, 70, 60, 45)):
+            ref = 'pool-%s' % index
+            other, invoice = self._order(ref, amount)
+            expected |= self._payment(other, amount, ref + '-cash', invoice=invoice)
+            entries.append({'order': {'id': ref}, 'amount': str(amount)})
+        payout = self._cash_payout('held-pool', entries, fee=10.43)
+        self.assertEqual(payout.amount, 454.57)
+        payout.generate_bank_statement()
+        self._process(payout)
+        self.assertEqual(payout.state, 'validated')
+        self.assertEqual(payout.unreconciled_transaction_count, 0)
+        self.assertEqual(payout.payout_transaction_ids.filtered('shop_cash_kind').shop_cash_payment_ids, expected)
+        self.assertTrue(cash._seek_for_lines()[0].reconciled)
+        original = self._statement_lines(payout).line_ids
+        self._process(payout)
+        self.assertEqual(self._statement_lines(payout).line_ids, original)
+        self.assertEqual(card.move_id, card_move)
+        self.assertEqual(card.memo, card_memo)
+        self.assertEqual(card._seek_for_lines()[0].matched_credit_ids, card_match)
+        self.assertEqual(self.env['account.payment'].search([('partner_id', '=', order.partner_id.id)]), payments)
+        for payment in payments:
+            receivable = payment._seek_for_lines()[1]
+            self.assertFalse(receivable.reconciled)
+            self.assertEqual(receivable.amount_residual_currency, -payment.amount)
+        self.assertEqual(order.state, 'draft')
+        self.assertTrue(order.is_risky_order)
+        self.assertEqual(order.risk_ids.recommendation, 'investigate')
+        self.assertEqual(order.is_on_hold, hold)
+        self.assertFalse(order.picking_ids or order.order_line.move_ids or order.invoice_ids)
+
+    def test_held_quotation_blocks_automatic_and_bulk_cash_recording(self):
+        order, card, payload, events = self._held_quotation()
+        with patch.object(type(order), '_shopify_cash_source', return_value=(payload, events)):
+            with self.assertRaises(UserError):
+                order._sync_shopify_cash()
+            with self.assertRaises(UserError):
+                order._build_shopify_cash_plan(repair=True)
+        self.assertFalse(order.shopify_payment_audit_ids)
+        self.assertFalse(card.shopify_cash_order_id)
+
+    def test_held_quotation_refuses_missing_card_receipt(self):
+        order, _card, payload, events = self._held_quotation('missing')
+        with patch.object(type(order), '_shopify_cash_source', return_value=(payload, events)):
+            self.assertEqual(self._held_preview(order).state, 'blocked')
+        self.assertFalse(self.env['account.payment'].search([('partner_id', '=', order.partner_id.id)]))
+
+    def test_held_quotation_refuses_unsettled_card_receipt(self):
+        order, card, payload, events = self._held_quotation('unmatched')
+        with patch.object(type(order), '_shopify_cash_source', return_value=(payload, events)):
+            self.assertEqual(self._held_preview(order).state, 'blocked')
+        self.assertFalse(card._seek_for_lines()[0].reconciled)
+
+    def test_held_quotation_requires_exact_original_card_payout(self):
+        order, card, payload, events = self._held_quotation('wrong_charge')
+        self.assertTrue(card._seek_for_lines()[0].reconciled)
+        with patch.object(type(order), '_shopify_cash_source', return_value=(payload, events)):
+            preview = self._held_preview(order)
+            self.assertEqual(preview.state, 'blocked')
+            self.assertIn('original Shopify payout charge', preview.preview_html)
+        self.assertFalse(order.shopify_payment_audit_ids or card.shopify_cash_order_id)
+
+    def test_held_quotation_refuses_unidentified_possible_shop_cash_duplicate(self):
+        order, card, payload, events = self._held_quotation()
+        unknown = self._payment(order, 30, False)
+        unknown.write({'shopify_instance_id': False, 'shopify_cash_order_id': False,
+                       'shopify_cash_gateway': False, 'shopify_cash_kind': False})
+        with patch.object(type(order), '_shopify_cash_source', return_value=(payload, events)):
+            self.assertEqual(self._held_preview(order).state, 'blocked')
+        self.assertFalse(unknown.shopify_cash_order_id or card.shopify_cash_order_id)
+
+    def test_held_quotation_rechecks_source_risk_and_delivery_hold_before_apply(self):
+        order, card, payload, events = self._held_quotation()
+        with patch.object(type(order), '_shopify_cash_source', return_value=(payload, events)):
+            preview = self._held_preview(order)
+            self.assertEqual(preview.state, 'preview', preview.preview_html)
+            payload['financial_status'] = 'refunded'
+            with self.assertRaises(UserError):
+                preview.action_apply()
+            payload['financial_status'] = 'paid'
+            order.is_risky_order = False
+            with self.assertRaises(UserError):
+                preview.action_apply()
+            order.is_risky_order = True
+            preview = self._held_preview(order)
+            self.assertEqual(preview.state, 'preview', preview.preview_html)
+            order.hold_reason_id = self.env['sale.order.hold.reason'].create({'name': 'Added after preview'})
+            order.action_place_on_hold()
+            with self.assertRaises(UserError):
+                preview.action_apply()
+        self.assertEqual(order.state, 'draft')
+        self.assertFalse(order.shopify_payment_audit_ids or order.invoice_ids or order.picking_ids)
+        self.assertFalse(card.shopify_cash_order_id)
+
     def test_card_and_shop_cash_clear_invoice_and_validate_payout(self):
         order, invoice = self._order('mixed', 265.91)
         card = self._payment(order, 225.91, 'card', gateway='shopify_payments', invoice=invoice)

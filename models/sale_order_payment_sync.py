@@ -327,6 +327,77 @@ class SaleOrderPaymentSync(models.Model):
         return bool(receivables) and all(receivables.mapped('reconciled'))
 
     def _build_shopify_cash_plan(self, repair=False, allow_invoice_receipt=False, source=None):
+        return self._prepare_shopify_cash_plan(repair, allow_invoice_receipt, source)
+
+    def _held_shop_cash_plan(self):
+        """Explicit single-quotation review only. Never enabled by an RPC context flag."""
+        self.ensure_one()
+        if not self.env.user.has_group('account.group_account_manager'):
+            raise UserError(_('Only accounting managers can review Shop Cash on a quotation.'))
+        if (self.state not in ('draft', 'sent') or not self.is_risky_order or self.canceled_in_shopify
+                or self.shopify_order_status != 'unfulfilled' or not self.is_shopify_multi_payment
+                or self.picking_ids or self.order_line.move_ids or self.invoice_ids
+                or self.shopify_instance_id.shopify_company_id != self.company_id):
+            raise UserError(_('Review one flagged Shopify quotation with no deliveries or invoices.'))
+        payload, transactions = self._shopify_cash_source()
+        if (payload.get('test') or payload.get('currency') != self.currency_id.name
+                or any(tx.get('test') for tx in transactions)):
+            raise UserError(_('Check the live Shopify order currency and exclude test transactions.'))
+        plan = self._prepare_shopify_cash_plan(False, False, (payload, transactions), held_quotation=True)
+        events = plan['events']
+        if (plan['mode'] != 'prepayment' or plan['document_ids'] or plan['replace_ids'] or plan['credits']
+                or len(events) != 2 or len(self.shopify_payment_ids) != 2
+                or {row['gateway'] for row in events} != {'shopify_payments', 'shop_cash'}):
+            raise UserError(_('The quotation requires one Shopify Payments receipt and one Shop Cash capture.'))
+        for event in events:
+            split = self.shopify_payment_ids.filtered(lambda row: row.payment_transaction_id == event['id'])
+            if (len(split) != 1 or split.payment_gateway_id.code != event['gateway']
+                    or split.workflow_id.journal_id.id != event['journal_id']
+                    or self.currency_id.compare_amounts(split.amount, float(event['amount']))):
+                raise UserError(_('The quotation payment breakdown does not match Shopify transaction %s.', event['id']))
+            payment = self.env['account.payment'].browse(event['payment_id'])
+            if payment and (payment.shopify_instance_id != self.shopify_instance_id
+                            or payment.shopify_order_transaction_id != event['id']
+                            or payment.partner_type != 'customer' or payment.state not in ('in_process', 'paid')
+                            or (payment.shopify_source_order_id and payment.shopify_source_order_id != self.shopify_order_id)):
+                raise UserError(_('The payment must identify the exact Shopify store, order and transaction.'))
+            if event['gateway'] == 'shopify_payments':
+                self._check_quotation_card_match(payment, event)
+                continue
+            if event['kind'] != 'capture':
+                raise UserError(_('A successful Shop Cash capture is required.'))
+            # A manually entered, unlinked receipt must not become a second customer credit.
+            if self.env['account.payment'].search_count([
+                    ('company_id', '=', self.company_id.id), ('currency_id', '=', self.currency_id.id),
+                    ('partner_id.commercial_partner_id', '=', self.partner_id.commercial_partner_id.id),
+                    ('payment_type', '=', 'inbound'), ('state', 'not in', ('canceled', 'rejected')),
+                    ('amount', '=', float(event['amount'])), ('id', 'not in', payment.ids),
+                    '|', ('shopify_order_transaction_id', '=', False),
+                         ('shopify_order_transaction_id', '=', event['id'])]):
+                raise UserError(_('Another payment may represent this Shop Cash capture. Review its transaction ID.'))
+        plan['held_quotation'] = True
+        plan['quotation_state'] = self.state
+        plan['delivery_hold'] = self.is_on_hold
+        return plan
+
+    def _check_quotation_card_match(self, payment, event):
+        """A generic clearing offset is not proof of a settled Shopify card charge."""
+        if not payment:
+            raise UserError(_('The original card receipt must already exist.'))
+        liquidity = payment._seek_for_lines()[0]
+        matches = liquidity.matched_credit_ids
+        statement = matches.credit_move_id.move_id.statement_line_id
+        charge = statement.payout_line_id
+        if (not liquidity.reconciled or len(matches) != 1 or liquidity.matched_debit_ids
+                or len(statement) != 1 or not statement.is_reconciled
+                or charge.transaction_type != 'charge' or charge.payout_id.instance_id != self.shopify_instance_id
+                or charge.source_order_id != self.shopify_order_id
+                or (charge.order_id and charge.order_id != self)
+                or charge.source_order_transaction_id != event['id']
+                or self.currency_id.compare_amounts(charge.amount, payment.amount)):
+            raise UserError(_('The card payment must match the original Shopify payout charge for this quotation.'))
+
+    def _prepare_shopify_cash_plan(self, repair, allow_invoice_receipt, source, *, held_quotation=False):
         self.ensure_one()
         if self.env['shopify.shop.cash.match.ept'].sudo().search_count([
                 ('instance_id', '=', self.shopify_instance_id.id), ('order_ref', '=', self.shopify_order_id),
@@ -364,7 +435,7 @@ class SaleOrderPaymentSync(models.Model):
             archived_cash = (not documents and self.state == 'cancel' and not self.canceled_in_shopify
                              and is_archived_refunded_shopify_order(payload))
             cash_only = cancelled_cash or archived_cash
-            prepayment = not documents and self.state == 'sale' and not self.canceled_in_shopify
+            prepayment = not documents and (self.state == 'sale' or held_quotation) and not self.canceled_in_shopify
             if (not invoices and not cash_only and not prepayment) or documents.filtered(lambda move: move.company_id != self.company_id
                                                   or move.currency_id != self.currency_id):
                 raise ShopifyRepairBlocked(_('Posted invoices in the order company and currency are required.'), 'documents')

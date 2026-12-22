@@ -1,5 +1,29 @@
 # Shopify cash transactions and payment repair
 
+## Shop Cash during fraud review
+
+From **18.0.3.70**, an accounting manager can open **Preview / Repair Shopify
+Payments** on a single flagged, unconfirmed quotation. The quotation must have
+no invoices, stock moves or deliveries. Shopify must show a fully paid,
+unfulfilled order with no refunds. The two payments must match the quotation's
+gateway amounts and transaction IDs. Odoo must already have reconciled the
+card receipt to the original Shopify payout charge.
+
+Check that the preview says **Payment only on a flagged quotation** and reuses
+the matched card receipt. Verify the Shop Cash capture before using **Apply
+Reviewed Repair**. A possible duplicate or a change since preview requires
+review. The action records captured money as customer credit, preserves risk
+review and any delivery hold, and leaves the quotation unconfirmed. It does
+not create an invoice, release a shipment or charge the customer.
+
+Run **Reconcile Bank Statement** on the payout with the pooled Shop Cash
+credit. Verify all constituent payments, zero unreconciled transactions and
+the existing bank match. A previously matched bank deposit must not be
+transferred a second time. Bulk repairs and automatic imports cannot initiate
+this quotation repair.
+
+## Prepayments before shipment
+
 Version **18.0.3.47** supports prepayments before shipment, including RX order
 #140664. A confirmed, fully paid, unfulfilled order without active invoices or
 refunds can record its successful captures now. The captured cash, current Shopify

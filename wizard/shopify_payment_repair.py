@@ -34,6 +34,15 @@ class ShopifyPaymentRepair(models.TransientModel):
                     or self.repair_case_id.transaction_ids.payout_id - self.repair_case_id.wizard_id.payout_ids):
                 raise UserError(_('The payment preview must still belong to its saved payout case.'))
 
+    def _reviewed_plan(self, order):
+        # Keep automatic sync, multi-order repairs and the bulk payout wizard
+        # on their existing confirmed-order path.
+        if (len(self.order_ids) == 1 and not self.repair_case_id and not self.allow_invoice_receipt
+                and order.state in ('draft', 'sent') and order.is_risky_order
+                and order.shopify_payment_ids.filtered(lambda row: row.payment_gateway_id.code == 'shop_cash')):
+            return order._held_shop_cash_plan()
+        return order._build_shopify_cash_plan(repair=True, allow_invoice_receipt=self.allow_invoice_receipt)
+
     def action_preview(self):
         self._check_manager()
         if self.state == 'done':
@@ -43,7 +52,7 @@ class ShopifyPaymentRepair(models.TransientModel):
         for order in self.order_ids.sorted('id'):
             sections.append(Markup('<h3>%s</h3>') % escape(order.display_name))
             try:
-                plan = order._build_shopify_cash_plan(repair=True, allow_invoice_receipt=self.allow_invoice_receipt)
+                plan = self._reviewed_plan(order)
             except UserError as error:
                 blocked = True
                 invoice_receipt_available |= getattr(error, 'repair_route', '') == 'invoice_receipt'
@@ -66,7 +75,12 @@ class ShopifyPaymentRepair(models.TransientModel):
             sections.append(Markup('<p>Invoice treatment: %s. Replace legacy payments: %s. Create credit notes: %s.</p>')
                             % (escape(treatment), escape(', '.join(map(str, plan['replace_ids'])) or 'None'),
                                len(plan['credits'])))
-            if plan['mode'] == 'prepayment':
+            if plan.get('held_quotation'):
+                sections.append(Markup('<p><strong>Payment only on a flagged quotation.</strong> '
+                                       'Preserve the matched card receipt and leave both amounts as customer credit. '
+                                       'The quotation stays unconfirmed. Fraud review and delivery settings stay unchanged. '
+                                       'No invoice, shipment or customer notification is created.</p>'))
+            elif plan['mode'] == 'prepayment':
                 sections.append(Markup('<p>Record the captured payment now for payout reconciliation. '
                                        'No invoice is created. The same payment will be applied when the shipment invoice posts; '
                                        'its original date and payout match are retained.</p>'))
@@ -131,16 +145,20 @@ class ShopifyPaymentRepair(models.TransientModel):
             payouts._lock_settlement_payouts()
         for order in self.order_ids.sorted('id'):
             order._lock_shopify_cash()
-        fresh = [order._build_shopify_cash_plan(repair=True, allow_invoice_receipt=self.allow_invoice_receipt)
-                 for order in self.order_ids.sorted('id')]
+        fresh = [self._reviewed_plan(order) for order in self.order_ids.sorted('id')]
         if fingerprint(fresh) != fingerprint(self.plan_json):
             raise UserError(_('Shopify transactions, configuration or accounting changed after preview. Refresh the preview before applying.'))
         with self.env.cr.savepoint():
             for order, plan in zip(self.order_ids.sorted('id'), fresh):
-                if self.repair_case_id:
+                if self.repair_case_id or plan.get('held_quotation'):
                     order = order.with_context(tracking_disable=True, mail_create_nosubscribe=True,
                                                shopify_silent_cancelled_import=True)
                 payments = order._apply_shopify_cash_plan(plan)
+                if plan.get('held_quotation') and (
+                        order.state != plan['quotation_state'] or not order.is_risky_order
+                        or order.is_on_hold != plan['delivery_hold'] or order.picking_ids
+                        or order.order_line.move_ids or order.invoice_ids):
+                    raise UserError(_('The quotation or fulfillment status changed. Payment repair was rolled back.'))
                 if self.repair_case_id:
                     audit = order.shopify_payment_audit_ids.sorted('id', reverse=True)[:1]
                     self.repair_case_id.write({'payment_ids': [(6, 0, payments.ids)],
