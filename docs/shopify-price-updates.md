@@ -10,7 +10,13 @@ Use **Shopify → Products → Update Prices** as a Shopify Manager. You can als
 4. Check the eligible SKUs, blocked rows, currency, and store time. Click **Approve SKU List and Schedule** before the start time. This authorizes future amounts without another review. A preview by itself never publishes.
 5. Confirm the run is **Queued**. At or after the start, the Odoo worker checks for changes approximately once a minute. Review results in **Price Update History → View Variants**. Filter by status, SKU or product class. Use **Cancel Remaining** to stop an approved run between batches. Already published prices stay in place.
 
-Each eligible SKU can update once. The first positive Sales Price detected during the watch period that differs from the Odoo preview becomes its target. Changes made between preview and midnight also qualify. A difference between Shopify and an unchanged Odoo price does not trigger an update. Load final values in one step to avoid publishing interim amounts. The worker does not change prices in Odoo or initiate the upstream import.
+Each eligible Shopify variant can update once. The first positive Sales Price detected during the watch period that differs from the Odoo preview becomes its target. Changes made between preview and midnight also qualify. A difference between Shopify and an unchanged Odoo price does not trigger an update. Load final values in one step to avoid publishing interim amounts. The worker does not change prices in Odoo or initiate the upstream import.
+
+## One SKU on multiple listings
+
+The SKU filter, including the shortcut from **Product Variants**, finds all matching mappings in the store. When several Shopify variants share one Odoo product, each distinct Shopify variant ID gets its own row, live price check and result. Active, draft and unlisted versions are eligible. Archived listings are skipped. A repeated Shopify variant ID or one SKU linked to conflicting Odoo products is blocked for review.
+
+If a previous preview blocked a shared SKU, click **New Preview** after the upgrade and review the resulting variant IDs. Previously approved runs keep their original scope.
 
 This is a one-time run. It depends on Odoo cron workers and Shopify availability. Processing can start after midnight and batches can finish after the watch period. If the import misses the window, preview the current prices again and use the immediate action after review.
 

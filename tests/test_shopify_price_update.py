@@ -104,6 +104,94 @@ class TestShopifyPriceUpdate(TransactionCase):
         self.now = self.start + timedelta(minutes=minutes)
         self.env['shopify.price.update'].sudo()._cron_process()
 
+    def _shared_sku(self):
+        sku = 'TWE02N001'
+        product = self.products[0]
+        product.write({'default_code': sku, 'list_price': 279})
+        self.mappings[:2].shopify_template_id.write({'product_tmpl_id': product.product_tmpl_id.id})
+        self.mappings[:2].write({'default_code': sku, 'product_id': product.id})
+        for key in ('1', '2'):
+            self.nodes[key]['sku'] = sku
+        self.prices.update({'1': '279.00', '2': '269.00'})
+        return sku
+
+    def test_shared_sku_watches_each_listing(self):
+        sku = self._shared_sku()
+        self.nodes['2']['product']['status'] = 'DRAFT'
+        run = self.preview(scope='sku', skus=sku + '\n' + sku, timing='changes', scheduled_at=self.start)
+        self.assertEqual((run.pending_count, run.issue_count), (2, 0))
+        self.assertEqual({line.variant_ref: line.previous for line in run.line_ids}, {'1': 279, '2': 269})
+        self.assertFalse(self.writes)
+        run.action_confirm()
+        self.tick()
+        self.assertFalse(self.writes)
+        self.products[0].list_price = 299
+        self.tick(1)
+        self.assertEqual((run.done_count, run.issue_count), (2, 0))
+        self.assertEqual(self.prices, {'1': '299.0', '2': '299.0', '3': '105.00'})
+        self.assertEqual(len(self.writes), 2)
+
+    def test_archived_version_does_not_block_unlisted_version(self):
+        sku = self._shared_sku()
+        self.nodes['1']['product']['status'] = 'ARCHIVED'
+        self.nodes['2']['product']['status'] = 'UNLISTED'
+        run = self.preview(scope='sku', skus=sku)
+        self.assertEqual((run.pending_count, run.issue_count), (1, 1))
+        run.action_confirm()
+        self.tick()
+        self.assertEqual(run.done_count, 1)
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.writes[0]['variants'][0]['id'], api.gid('ProductVariant', 2))
+
+    def test_shared_sku_variants_under_one_shopify_product(self):
+        sku = self._shared_sku()
+        self.mappings[1].shopify_template_id = self.mappings[0].shopify_template_id
+        self.nodes['2']['product'] = self.nodes['1']['product']
+        self.prices['1'] = '259.00'
+        run = self.preview(scope='sku', skus=sku)
+        run.action_confirm()
+        self.tick()
+        self.assertEqual(run.done_count, 2)
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual({item['id'] for item in self.writes[0]['variants']},
+                         {api.gid('ProductVariant', 1), api.gid('ProductVariant', 2)})
+
+    def test_shared_sku_class_skips_only_unchanged_listing(self):
+        self._shared_sku()
+        run = self.preview(scope='class', category_ids=[Command.set(self.parent.ids)])
+        self.assertEqual((run.pending_count, run.skipped_count, run.issue_count), (1, 1, 0))
+        run.action_confirm()
+        self.tick()
+        self.assertEqual(self.writes, [{'productId': api.gid('Product', 12), 'variants': [
+            {'id': api.gid('ProductVariant', 2), 'price': '279.0'}]}])
+
+    def test_shared_sku_all_blocks_only_drifted_listing(self):
+        self._shared_sku()
+        self.prices.update({'1': '259.00', '3': '100.00'})
+        run = self.preview()
+        run.action_confirm()
+        self.prices['1'] = '249.00'
+        self.tick()
+        self.assertEqual((run.done_count, run.issue_count, run.skipped_count), (1, 1, 1))
+        self.assertEqual(self.prices['1'], '249.00')
+        self.assertEqual(self.prices['2'], '279.0')
+
+    def test_same_remote_variant_twice_remains_blocked(self):
+        sku = self._shared_sku()
+        self.mappings[1].variant_id = '1'
+        run = self.preview(scope='sku', skus=sku)
+        self.assertEqual((run.pending_count, run.issue_count), (0, 2))
+        self.assertTrue(all('variant ID' in line.reason for line in run.line_ids))
+        self.post.assert_not_called()
+
+    def test_sku_with_conflicting_odoo_products_remains_blocked(self):
+        self.products[1].default_code = 'A'
+        self.mappings[1].default_code = 'A'
+        run = self.preview(scope='sku', skus='A')
+        self.assertEqual((run.pending_count, run.issue_count), (0, 2))
+        self.assertTrue(all('Odoo product' in line.reason for line in run.line_ids))
+        self.post.assert_not_called()
+
     def test_preview_sku_is_read_only_and_applies_only_price(self):
         run = self.preview(scope='sku', skus=' A , A\nB\nMISSING ')
         self.assertEqual(run.state, 'ready')

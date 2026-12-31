@@ -1,6 +1,6 @@
 """Scope selection. Creating a preview never authorizes a Shopify write."""
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, time, timedelta
 
 import pytz
@@ -66,7 +66,11 @@ class ShopifyPriceUpdateWizard(models.TransientModel):
         variants = self.env['shopify.product.product.ept'].search(domain, order='shopify_template_id, id')
         if not variants:
             raise UserError(_('No active Shopify variant mappings matched this selection.'))
-        sku_counts = Counter(variants.mapped('default_code'))
+        # A SKU can be sold on several listings. The variant ID identifies the
+        # Shopify destination, while the Odoo product identifies the price source.
+        products_by_sku = defaultdict(set)
+        for mapping in variants:
+            products_by_sku[mapping.default_code].add(mapping.product_id.id)
         id_counts = Counter(variants.mapped('variant_id'))
         rows = []
         for mapping in variants:
@@ -79,8 +83,12 @@ class ShopifyPriceUpdateWizard(models.TransientModel):
                 gid('Product', template.shopify_tmpl_id)
             except PriceError as error:
                 issue = str(error)
-            if not issue and (not sku or not sku.strip() or sku_counts[sku] > 1 or id_counts[mapping.variant_id] > 1):
-                issue = _('Missing SKU or duplicate SKU / variant mapping.')
+            if not issue and not (sku or '').strip():
+                issue = _('Shopify SKU is missing.')
+            if not issue and id_counts[mapping.variant_id] > 1:
+                issue = _('Multiple mappings use Shopify variant ID %s.', mapping.variant_id)
+            if not issue and len(products_by_sku[sku]) > 1:
+                issue = _('SKU %s is linked to more than one Odoo product.', sku)
             if not issue and not mapping._price_mapping_valid(self.instance_id):
                 issue = _('Inactive, inconsistent or mismatched product mapping.')
             amount = self.instance_id.shopify_company_id.currency_id.round(product.lst_price)
@@ -92,7 +100,7 @@ class ShopifyPriceUpdateWizard(models.TransientModel):
                 'product_ref': template.shopify_tmpl_id, 'baseline': amount,
                 'state': 'blocked' if issue else 'checking', 'reason': issue,
             })
-        for sku in sorted(requested.difference(sku_counts)):
+        for sku in sorted(requested.difference(products_by_sku)):
             rows.append({'sku': sku, 'state': 'blocked', 'reason': _('No active mapping in this store.')})
         return rows
 

@@ -11,6 +11,10 @@
                     <field name="scope" widget="radio" options="{'horizontal': True}"/>
                     <field name="skus" invisible="scope != 'sku'" required="scope == 'sku'"
                            placeholder="Paste exact SKUs, one per line or separated by commas"/>
+                    <div colspan="2" class="text-muted" invisible="scope != 'sku'">
+                        Each SKU includes all matching Shopify variants in this store, including drafts.
+                        Archived listings are skipped. Review the variant IDs before approval.
+                    </div>
                     <field name="category_ids" widget="many2many_tags" invisible="scope != 'class'"
                            required="scope == 'class'" options="{'no_create': True}"
                            placeholder="Choose Odoo categories, including their subcategories"/>
@@ -20,7 +24,7 @@
                     <field name="window_minutes" invisible="timing != 'changes'" required="timing == 'changes'"/>
                 </group>
                 <div class="alert alert-warning" role="alert" invisible="timing != 'changes'">
-                    Review the SKU list and current prices now. Starting at the selected time, Odoo checks for Sales Prices that differ from this preview. Approval authorizes the first detected change per SKU without another review. Unchanged SKUs will be skipped.
+                    Review the SKU list and current prices now. Starting at the selected time, Odoo checks for Sales Prices that differ from this preview. Approval authorizes the first detected change for each eligible variant without another review. Unchanged prices will be skipped.
                 </div>
                 <div class="alert alert-info" role="status" invisible="timing != 'scheduled'">
                     This schedules the exact prices shown in the preview. To pick up a later Odoo price import, choose “Schedule new Sales Prices as they change”.
@@ -46,6 +50,7 @@
             <list create="0" edit="0" delete="0" decoration-danger="state in ('blocked', 'failed')"
                   decoration-muted="state in ('unchanged', 'cancelled')" decoration-success="state == 'done'">
                 <field name="sku"/>
+                <field name="variant_ref" optional="show"/>
                 <field name="product_id"/>
                 <field name="category_id" optional="show"/>
                 <field name="currency_id" column_invisible="True"/>
@@ -56,7 +61,6 @@
                 <field name="state" widget="badge"/>
                 <field name="reason"/>
                 <field name="applied_at" optional="hide"/>
-                <field name="variant_ref" optional="hide"/>
                 <field name="product_ref" optional="hide"/>
             </list>
         </field>
@@ -120,7 +124,7 @@
                         Checking live Shopify prices in the background. Refresh to see the preview. Nothing will publish until approved.
                     </div>
                     <div role="alert" class="alert alert-warning" invisible="state not in ('ready','queued','running') or timing != 'changes'">
-                        Approval covers the listed eligible SKUs and future prices. Each SKU is updated once if its Odoo Sales Price differs from the preview during the watch period. The new amounts will publish automatically.
+                        Approval covers all eligible variants listed below, including drafts. Each variant is updated once if its Odoo Sales Price differs from the preview during the watch period. The new amounts will publish automatically.
                     </div>
                     <div role="alert" class="alert alert-warning" invisible="not message"><field name="message"/></div>
                     <group>
