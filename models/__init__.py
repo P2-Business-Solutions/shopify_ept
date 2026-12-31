@@ -5,6 +5,7 @@ from . import res_company
 from . import instance_ept
 from . import shopify_template_ept
 from . import shopify_product_ept
+from . import shopify_price_update
 from . import common_product_image_ept
 from . import product_data_queue
 from . import product_data_queue_line

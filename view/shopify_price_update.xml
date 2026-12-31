@@ -1,0 +1,186 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_shopify_price_update_wizard" model="ir.ui.view">
+        <field name="name">shopify.price.update.wizard.form</field>
+        <field name="model">shopify.price.update.wizard</field>
+        <field name="arch" type="xml">
+            <form string="Update Shopify Prices">
+                <p>Use each variant’s Odoo Sales Price, including variant extras. Only the Shopify selling price will change. Compare-at prices, inventory, publication and page content stay untouched.</p>
+                <group>
+                    <field name="instance_id" options="{'no_create': True, 'no_open': True}"/>
+                    <field name="scope" widget="radio" options="{'horizontal': True}"/>
+                    <field name="skus" invisible="scope != 'sku'" required="scope == 'sku'"
+                           placeholder="Paste exact SKUs, one per line or separated by commas"/>
+                    <field name="category_ids" widget="many2many_tags" invisible="scope != 'class'"
+                           required="scope == 'class'" options="{'no_create': True}"
+                           placeholder="Choose Odoo categories, including their subcategories"/>
+                    <field name="timing" widget="radio"/>
+                    <field name="scheduled_at" invisible="timing == 'now'" required="timing != 'now'"/>
+                    <field name="time_hint" invisible="timing == 'now'" nolabel="1" colspan="2" class="text-muted"/>
+                    <field name="window_minutes" invisible="timing != 'changes'" required="timing == 'changes'"/>
+                </group>
+                <div class="alert alert-warning" role="alert" invisible="timing != 'changes'">
+                    Review the SKU list and current prices now. Starting at the selected time, Odoo checks for Sales Prices that differ from this preview. Approval authorizes the first detected change per SKU without another review. Unchanged SKUs will be skipped.
+                </div>
+                <div class="alert alert-info" role="status" invisible="timing != 'scheduled'">
+                    This schedules the exact prices shown in the preview. To pick up a later Odoo price import, choose “Schedule new Sales Prices as they change”.
+                </div>
+                <footer>
+                    <button name="action_preview" string="Preview Prices" type="object" class="btn-primary"/>
+                    <button string="Cancel" special="cancel" class="btn-secondary"/>
+                </footer>
+            </form>
+        </field>
+    </record>
+    <record id="action_shopify_price_update_wizard" model="ir.actions.act_window">
+        <field name="name">Update Prices</field>
+        <field name="res_model">shopify.price.update.wizard</field>
+        <field name="view_mode">form</field>
+        <field name="target">new</field>
+    </record>
+
+    <record id="view_shopify_price_update_line_list" model="ir.ui.view">
+        <field name="name">shopify.price.update.line.list</field>
+        <field name="model">shopify.price.update.line</field>
+        <field name="arch" type="xml">
+            <list create="0" edit="0" delete="0" decoration-danger="state in ('blocked', 'failed')"
+                  decoration-muted="state in ('unchanged', 'cancelled')" decoration-success="state == 'done'">
+                <field name="sku"/>
+                <field name="product_id"/>
+                <field name="category_id" optional="show"/>
+                <field name="currency_id" column_invisible="True"/>
+                <field name="has_previous" column_invisible="True"/>
+                <field name="previous" invisible="not has_previous"/>
+                <field name="baseline" invisible="not product_id"/>
+                <field name="target" invisible="not target"/>
+                <field name="state" widget="badge"/>
+                <field name="reason"/>
+                <field name="applied_at" optional="hide"/>
+                <field name="variant_ref" optional="hide"/>
+                <field name="product_ref" optional="hide"/>
+            </list>
+        </field>
+    </record>
+    <record id="view_shopify_price_update_line_search" model="ir.ui.view">
+        <field name="name">shopify.price.update.line.search</field>
+        <field name="model">shopify.price.update.line</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="sku"/>
+                <field name="product_id"/>
+                <field name="category_id"/>
+                <filter name="pending" string="Pending" domain="[('state','in',['change','waiting','checking'])]"/>
+                <filter name="issues" string="Blocked or failed" domain="[('state','in',['blocked','failed'])]"/>
+                <filter name="updated" string="Updated" domain="[('state','=','done')]"/>
+                <filter name="unchanged" string="Unchanged" domain="[('state','=','unchanged')]"/>
+                <group>
+                    <filter name="by_class" string="Product class" context="{'group_by': 'category_id'}"/>
+                    <filter name="by_status" string="Status" context="{'group_by': 'state'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+    <record id="action_shopify_price_update_lines" model="ir.actions.act_window">
+        <field name="name">Price Details</field>
+        <field name="res_model">shopify.price.update.line</field>
+        <field name="view_mode">list</field>
+        <field name="domain">[('run_id', '=', active_id)]</field>
+    </record>
+
+    <record id="view_shopify_price_update_form" model="ir.ui.view">
+        <field name="name">shopify.price.update.form</field>
+        <field name="model">shopify.price.update</field>
+        <field name="arch" type="xml">
+            <form create="0" edit="0" delete="0" duplicate="0">
+                <header>
+                    <button name="action_confirm" type="object" class="btn-primary" string="Push Prices"
+                            invisible="state != 'ready' or not pending_count or timing != 'now'"
+                            confirm="Push the eligible previewed prices to Shopify now?"/>
+                    <button name="action_confirm" type="object" class="btn-primary" string="Schedule Prices"
+                            invisible="state != 'ready' or not pending_count or timing != 'scheduled'"
+                            confirm="Schedule the eligible previewed prices for the displayed start time?"/>
+                    <button name="action_confirm" type="object" class="btn-primary" string="Approve SKU List and Schedule"
+                            invisible="state != 'ready' or not pending_count or timing != 'changes'"
+                            confirm="Authorize automatic publication of changed Odoo Sales Prices for these eligible SKUs during the displayed window? The new amounts will not require another approval."/>
+                    <button name="action_refresh" string="Refresh" type="object" invisible="state not in ('preparing','queued','running')"/>
+                    <button name="action_new_preview" string="New Preview" type="object" invisible="state in ('preparing','queued','running')"/>
+                    <button name="action_cancel" string="Cancel Remaining" type="object"
+                            invisible="state not in ('preparing','ready','queued','running')"
+                            confirm="Cancel remaining work? Already published prices will stay in Shopify."/>
+                    <field name="state" widget="statusbar" statusbar_visible="preparing,ready,queued,running,done"/>
+                </header>
+                <sheet>
+                    <div class="oe_button_box" name="button_box">
+                        <button name="%(action_shopify_price_update_lines)d" type="action" class="oe_stat_button" icon="fa-list">
+                            <field name="total_count" widget="statinfo" string="View Variants"/>
+                        </button>
+                    </div>
+                    <h1><field name="instance_id"/></h1>
+                    <div role="status" class="alert alert-info" invisible="state != 'preparing'">
+                        Checking live Shopify prices in the background. Refresh to see the preview. Nothing will publish until approved.
+                    </div>
+                    <div role="alert" class="alert alert-warning" invisible="state not in ('ready','queued','running') or timing != 'changes'">
+                        Approval covers the listed eligible SKUs and future prices. Each SKU is updated once if its Odoo Sales Price differs from the preview during the watch period. The new amounts will publish automatically.
+                    </div>
+                    <div role="alert" class="alert alert-warning" invisible="not message"><field name="message"/></div>
+                    <group>
+                        <group>
+                            <field name="scope"/>
+                            <field name="category_ids" widget="many2many_tags" invisible="scope != 'class'"/>
+                            <field name="timing"/>
+                            <field name="scheduled_at" invisible="not scheduled_at"/>
+                            <field name="store_time" invisible="not store_time"/>
+                            <field name="next_check" invisible="not next_check"/>
+                            <field name="currency_id"/>
+                        </group>
+                        <group>
+                            <field name="create_date" string="Preview requested"/>
+                            <field name="requested_by"/>
+                            <field name="approved_by" invisible="not approved_by"/>
+                            <field name="approved_at" invisible="not approved_at"/>
+                            <field name="pending_count"/>
+                            <field name="done_count"/>
+                            <field name="skipped_count"/>
+                            <field name="issue_count"/>
+                        </group>
+                    </group>
+                    <field name="line_ids" readonly="1" mode="list"
+                           context="{'list_view_ref': 'shopify_ept.view_shopify_price_update_line_list'}"/>
+                </sheet>
+            </form>
+        </field>
+    </record>
+    <record id="view_shopify_price_update_list" model="ir.ui.view">
+        <field name="name">shopify.price.update.list</field>
+        <field name="model">shopify.price.update</field>
+        <field name="arch" type="xml">
+            <list create="0" edit="0" delete="0" decoration-danger="state in ('issues','failed')" decoration-success="state == 'done'">
+                <header>
+                    <button name="%(action_shopify_price_update_wizard)d" type="action" display="always" string="Update Prices"/>
+                </header>
+                <field name="create_date"/>
+                <field name="instance_id"/>
+                <field name="scope"/>
+                <field name="timing"/>
+                <field name="scheduled_at"/>
+                <field name="total_count"/>
+                <field name="pending_count"/>
+                <field name="done_count"/>
+                <field name="issue_count"/>
+                <field name="approved_by"/>
+                <field name="state" widget="badge"/>
+            </list>
+        </field>
+    </record>
+    <record id="action_shopify_price_updates" model="ir.actions.act_window">
+        <field name="name">Price Update History</field>
+        <field name="res_model">shopify.price.update</field>
+        <field name="view_mode">list,form</field>
+    </record>
+    <menuitem id="menu_shopify_price_update" name="Update Prices" sequence="3"
+              parent="menu_item_parent_shopify_products_ept" action="action_shopify_price_update_wizard"
+              groups="shopify_ept.group_shopify_manager_ept"/>
+    <menuitem id="menu_shopify_price_history" name="Price Update History" sequence="4"
+              parent="menu_item_parent_shopify_products_ept" action="action_shopify_price_updates"
+              groups="shopify_ept.group_shopify_manager_ept"/>
+</odoo>

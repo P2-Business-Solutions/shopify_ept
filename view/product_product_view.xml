@@ -7,6 +7,10 @@
         <field name="model">shopify.product.product.ept</field>
         <field name="arch" type="xml">
             <list create="false" sample="1">
+                <header>
+                    <button name="action_preview_selected_prices" type="object" string="Update Prices"
+                            groups="shopify_ept.group_shopify_manager_ept"/>
+                </header>
                 <field name="sequence"/>
                 <field name="name"/>
                 <field name="shopify_instance_id"/>
